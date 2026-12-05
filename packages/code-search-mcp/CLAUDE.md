@@ -419,9 +419,11 @@ which:
 1. Refuses with 409 if a run is already going (the one overlap gate for
    startup, schedule and `POST /index`); else sets
    `ctx.indexing.status = 'indexing'`, pushes a `start` history entry.
-2. Calls `indexFromPath(project, dirPath, { onProgress, onDetailedProgress })`;
+2. Calls `indexFromPath(project, dirPath, { onProgress, onDetailedProgress, freshCalibration })`;
    a cluster primary runs it in a child process instead
    (`indexInChildProcess` → `src/index-child.ts`, progress over IPC).
+   `freshCalibration` is true until a run completes after the server
+   starts, so each start recalibrates the vector index's `nprobes`.
 3. On success: `lastSuccess`, `lastDurationMs`, push `complete` entry.
 4. On error: `error` field set, push `error` entry, rethrow.
 

@@ -147,26 +147,34 @@ store, hybrid retrieval, project graph, structural hashing, repo profiling.
 - `maintainVectorIndex` / `planVectorIndex` / `readVectorIndexHealth`
   (`src/vector-index-maintenance.ts`) — write-path vector-index lifecycle:
   build at `minRows`, retrain once rows written since the last training
-  reach `trainedRows × CODE_SEARCH_VECTOR_RETRAIN_RATIO` (default 1; 0
+  reach `trainedRows × CODE_SEARCH_VECTOR_RETRAIN_RATIO` (default 0.3; 0
   disables), on an index-type config change, or once for an index with no
   training record; then `optimize()` — skipped on a run that wrote, deleted
   and trained nothing and left no row unindexed, since it rewrites every
   index (several GB at 1M rows); it prunes dataset versions older than
-  `CODE_SEARCH_LANCE_RETENTION_HOURS` (default 1). After a (re)training, once
-  rows written since the last calibration reach 10% of the table (new rows go
-  to the existing partitions, so rows unlike the training data need more
-  probes long before a retrain; between trainings it never lowers `nprobes`,
-  as a run's probes come mostly from the repos it changed; a failed attempt
-  waits for the next 10%), or once for an index never calibrated —
-  it calibrates `nprobes`: the fewest IVF probes
-  whose recall@10 vs an exact scan reaches 0.95 on ~100 query-like probes
-  the embed run samples (entity names, the names split into words, comment
-  lines — short texts embed away from code chunks, so in-distribution
-  probes would under-probe; `calibrateNprobes` in `vector-recall.ts`).
-  Records training + health (unindexed rows, calibrated `nprobes`) in
-  `vector_index.json`, surfaced via `getStats().vectorIndex`; `getRetriever`
-  applies the calibrated `nprobes` (`setCalibratedNprobes`) unless the index
-  config or `CODE_SEARCH_VECTOR_NPROBES` sets one (default 40 when none).
+  `CODE_SEARCH_LANCE_RETENTION_HOURS` (default 1). It calibrates `nprobes`
+  afresh after a (re)training, when the method or probe-query set changed
+  (`calibrationKey`), or for an index never calibrated; again on the first
+  run after a server start (`freshCalibration`) — afresh with real queries,
+  else never below the current count; and once rows written since the last
+  calibration reach 10% of the table (new rows go to the existing
+  partitions, so rows unlike the training data need more probes long before
+  a retrain), never below the current count, as sampled probes come mostly
+  from the repos a run changed; a failed growth attempt waits for the next
+  10%. Calibration (`calibrateNprobes` in `vector-recall.ts`) walks
+  up the recall@10 curve vs an exact scan (1, then ×√2 a step) and stops at
+  the knee — the fewest probes with recall ≥ 0.90 where doubling adds under 2
+  points — else at the fewest reaching 0.95, else every partition. Its probe
+  queries are the real ones in `calibration_queries.json` (a JSON array of
+  strings in the blob store) when present, else ~100 query-like texts the
+  embed run samples (entity names, the names split into words, comment lines
+  — short texts embed away from code chunks, so in-distribution probes would
+  under-probe). Records training + health (unindexed rows, `nprobes`, its
+  reason, curve and key) in `vector_index.json`, surfaced via
+  `getStats().vectorIndex`; `getRetriever` applies the calibrated `nprobes`
+  (`setCalibratedNprobes(calibratedNprobes(health))`, only a count of the
+  current method) unless the index config or `CODE_SEARCH_VECTOR_NPROBES` sets
+  one (default 150 when none).
 - `createEmbeddingProvider` (`src/embedder.ts`) — 6 providers:
   `codestral` / `voyage` / `openai` / `ollama` / `gemini-oauth` /
   `openai-compatible`, plus `auto`.

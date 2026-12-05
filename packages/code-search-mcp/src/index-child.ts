@@ -21,6 +21,7 @@ export interface IndexChildRun {
   dirPath: string;
   force?: boolean;
   config?: KnowledgeConfig;
+  freshCalibration?: boolean;
 }
 
 export type IndexChildMessage =
@@ -36,6 +37,7 @@ process.once('message', (run: IndexChildRun) => {
   indexFromPath(run.project, run.dirPath, {
     force: run.force,
     config: run.config,
+    freshCalibration: run.freshCalibration,
     onProgress: (message) => send({ type: 'progress', message }),
     onDetailedProgress: (progress) => send({ type: 'detail', progress }),
   }).then(

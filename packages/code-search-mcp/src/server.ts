@@ -619,6 +619,9 @@ function registerWorkerIpc(ctx: ServerContext): void {
 // Cluster primary: index runs go to a child process (set in startServer).
 let indexInChild = false;
 let activeIndexChild: ChildProcess | null = null;
+// Runs recalibrate the vector index's nprobes afresh until one completes after
+// this server started, so each start measures it again (besides growth).
+let freshCalibrationPending = true;
 
 /** Cluster primary: one index run in a child process (index-child.ts), so its
  *  CPU and memory stay off the primary; progress comes back over IPC. A child
@@ -643,7 +646,9 @@ function indexInChildProcess(
       activeIndexChild = null;
       finish();
     };
-    const run: IndexChildRun = { type: 'run', project, dirPath, force: opts.force, config: opts.config };
+    const run: IndexChildRun = {
+      type: 'run', project, dirPath, force: opts.force, config: opts.config, freshCalibration: opts.freshCalibration,
+    };
     child.on('message', (msg: IndexChildMessage) => {
       if (msg.type === 'ready') child.send(run);
       else if (msg.type === 'progress') opts.onProgress?.(msg.message);
@@ -702,6 +707,7 @@ async function trackedIndex(
     const stats = await (indexInChild ? indexInChildProcess : indexFromPath)(project, dirPath, {
       force: opts?.force,
       config: resolvedKnowledgeConfig(),
+      freshCalibration: freshCalibrationPending,
       onProgress: (m) => {
         ctx.indexing.message = m;
         progressLog.info(m);
@@ -713,6 +719,7 @@ async function trackedIndex(
       },
     });
 
+    freshCalibrationPending = false;
     // Fresh data on disk → drop the cached retriever so the next query rebuilds
     // against the new index (otherwise the cache would serve pre-reindex results).
     try { await invalidateRetriever(project); } catch { /* non-fatal */ }

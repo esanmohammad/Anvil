@@ -6,7 +6,7 @@ import type { FileIndexEntry } from '@esankhan3/anvil-knowledge-core';
 import { createEmbeddingProvider } from '@esankhan3/anvil-knowledge-core';
 import { resolveStorage, invalidateGraphStores } from './storage/resolve.js';
 import type { BlobStorePort, StorageBundle } from './storage/ports.js';
-import { maintainVectorIndex, readVectorIndexHealth } from './vector-index-maintenance.js';
+import { calibratedNprobes, calibrationKey, maintainVectorIndex, readVectorIndexHealth } from './vector-index-maintenance.js';
 import { contentHash, splitIdentifiers } from './vector-store.js';
 import { cosineSimilarity } from './query-router.js';
 import { FsBlobStore } from './storage/fs-blob-store.js';
@@ -634,6 +634,9 @@ export class KnowledgeIndexer {
     opts?: {
       onProgress?: (msg: string) => void;
       onDetailedProgress?: (progress: IndexProgress) => void;
+      /** Recalibrate the vector index's nprobes afresh this run (the first
+       *  after a server start), not only after a training or growth. */
+      freshCalibration?: boolean;
     },
   ): Promise<IndexStats> {
     const log = opts?.onProgress ?? (() => {});
@@ -775,10 +778,18 @@ export class KnowledgeIndexer {
       await vectorStore.deleteChunksByIds(byId);
       await vectorStore.deleteRepoRows(project, removedRepos);
     };
-    // Probes come from the scope's chunks; a small scope is topped up from
+    // Real search queries (calibration_queries.json), when present, are the
+    // probes: the probe count then fits what people search for. Otherwise
+    // probes come from the scope's chunks; a small scope is topped up from
     // other repos' files, visited in a seeded random order — read only when a
     // calibration actually runs.
+    const realQueries = await readCalibrationQueries(storage.blobs, log);
+    const calibration = {
+      calibrationKey: calibrationKey({ realQueriesHash: realQueries ? contentHash(JSON.stringify(realQueries)).slice(0, 12) : undefined }),
+      freshCalibration: opts?.freshCalibration,
+    };
     const probes = async (): Promise<number[][]> => {
+      if (realQueries) return createEmbeddingProvider(config.embedding).embed(realQueries);
       if (named < CALIBRATION_PROBES * 20) {
         const inScope = new Set(scope);
         const others = repoNames.filter((n) => !inScope.has(n));
@@ -809,7 +820,7 @@ export class KnowledgeIndexer {
       // (build / due retrain / optimize — a prior run may also have died before
       // folding its appends in).
       await vectorStore.ensureScalarIndexes();
-      const vectorIndex = await maintainVectorIndex(vectorStore, storage.blobs, { rowsWritten: 0, rowsDeleted, probes });
+      const vectorIndex = await maintainVectorIndex(vectorStore, storage.blobs, { rowsWritten: 0, rowsDeleted, probes, ...calibration });
       await storage.blobs.putJson(EMBED_PENDING_KEY, { all: false, repos: [], removed: [] } satisfies EmbedPending);
       // optimize() prunes dataset versions past the retention window; readers
       // only reopen on a generation bump, so signal them or a reader pinned to
@@ -1003,7 +1014,7 @@ export class KnowledgeIndexer {
     // last training reach the retrain ratio, and optimizes (folds this run's
     // appends into every index, compacts, prunes).
     await vectorStore.ensureScalarIndexes();
-    const vectorIndex = await maintainVectorIndex(vectorStore, storage.blobs, { rowsWritten: stored, rowsDeleted, probes });
+    const vectorIndex = await maintainVectorIndex(vectorStore, storage.blobs, { rowsWritten: stored, rowsDeleted, probes, ...calibration });
     log(`Stored ${newChunkCount} new chunks in LanceDB (${reused} reused by content, ${deletedFiles.length} files re-planned)`);
     // The stale-file list is applied — clear it, or a later no-change cycle
     // (buildKB returns early without rewriting it) would wipe those files again
@@ -1079,6 +1090,7 @@ export class KnowledgeIndexer {
       onProgress?: (msg: string) => void;
       onDetailedProgress?: (progress: IndexProgress) => void;
       force?: boolean;
+      freshCalibration?: boolean;
     },
   ): Promise<IndexStats> {
     // Phase 1: Build KB (fast)
@@ -1306,6 +1318,8 @@ export async function indexFromPath(
     force?: boolean;
     /** Explicit config — overrides the default project-yaml/env lookup. */
     config?: KnowledgeConfig;
+    /** Recalibrate nprobes afresh (a server's first run after it starts). */
+    freshCalibration?: boolean;
   },
 ): Promise<IndexStats> {
   const log = opts?.onProgress ?? (() => {});
@@ -1394,6 +1408,31 @@ async function indexFingerprint(basePath: string, blobs: BlobStorePort): Promise
 
 /** Chunks sampled per embed run for nprobes calibration probes. */
 const CALIBRATION_PROBES = 100;
+
+/** Blob of real search queries to calibrate nprobes on: a JSON array of
+ *  strings. Optional; without it, query-like texts from chunks are used. */
+export const CALIBRATION_QUERIES_KEY = 'calibration_queries.json';
+
+/** The real calibration queries (trimmed, deduplicated), or null when there
+ *  are none — an unreadable or malformed file is logged and ignored. */
+async function readCalibrationQueries(blobs: BlobStorePort, log: (msg: string) => void): Promise<string[] | null> {
+  let raw: unknown;
+  try {
+    raw = await blobs.getJson<unknown>(CALIBRATION_QUERIES_KEY);
+  } catch (err) {
+    log(`${CALIBRATION_QUERIES_KEY} is unreadable (${err instanceof Error ? err.message : String(err)}); calibrating on sampled probes`);
+    return null;
+  }
+  if (raw == null) return null;
+  const queries = Array.isArray(raw)
+    ? [...new Set(raw.filter((q): q is string => typeof q === 'string').map((q) => q.trim()).filter(Boolean))]
+    : [];
+  if (queries.length === 0) {
+    log(`${CALIBRATION_QUERIES_KEY} has no queries (expected a JSON array of strings); calibrating on sampled probes`);
+    return null;
+  }
+  return queries;
+}
 
 /** Query-like texts for nprobes calibration, from sampled chunks: the entity
  *  name as typed (identifier queries), split into lowercase words, or the
@@ -1535,8 +1574,9 @@ async function buildRetriever(
   // Load vector store
   const vectorStore = storage.vectors;
   await vectorStore.init();
-  // The probe count the writer calibrated for this index (vector_index.json).
-  vectorStore.setCalibratedNprobes((await readVectorIndexHealth(storage.blobs))?.nprobes);
+  // The probe count the writer calibrated for this index (vector_index.json),
+  // if the current method measured it.
+  vectorStore.setCalibratedNprobes(calibratedNprobes(await readVectorIndexHealth(storage.blobs)));
 
   // Open the system-graph store for graph-augmented retrieval. It prefers
   // system_graph.sqlite (org scale, bounded slice queries) and falls back to
