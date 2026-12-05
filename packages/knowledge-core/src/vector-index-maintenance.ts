@@ -30,11 +30,13 @@ const RETRAIN_BACKOFF_MS = 24 * 3_600_000;
 /** Mean recall@10 (vs an exact scan) the calibrated probe count must reach. */
 const TARGET_RECALL = 0.95;
 /** Recalibrate nprobes once rows written since the last calibration reach this
- *  share of the trained rows. optimize() files new rows under the existing
+ *  share of the table. optimize() files new rows under the existing
  *  centroids, so rows unlike the training data (new repos) spread over
  *  partitions their queries don't probe, and recall drops long before a
- *  retrain is due (0.61 on such rows after 0.9× growth in a test). A
- *  calibration costs one exact scan per probe query, so not every run. */
+ *  retrain is due (0.61 on such rows after 0.9× growth in a test). Rewritten
+ *  rows count too, as they do toward a retrain: a rewrite can move the data
+ *  as much as new rows. A calibration costs one exact scan per probe query,
+ *  so not every run; an attempt that fails waits for the next 10% too. */
 const RECALIBRATE_GROWTH = 0.1;
 
 export type VectorIndexAction = 'ensure' | 'retrain' | 'backoff' | 'none';
@@ -96,7 +98,8 @@ export async function readVectorIndexHealth(blobs: BlobStorePort): Promise<Vecto
  * optimize (fold appends, compact, prune), then record training + health.
  * `rowsWritten` = rows added to the table this run. `probes` supplies
  * query-like embeddings to calibrate nprobes against whenever the index was
- * (re)trained this run or has never been calibrated. Non-fatal throughout —
+ * (re)trained this run, has never been calibrated, or grew by
+ * RECALIBRATE_GROWTH since the last calibration. Non-fatal throughout —
  * failures are logged and recorded in `lastError`; a failed retrain keeps the
  * old index and the counter. Returns the record, or null when there is no
  * vector index (no table, or below minRows).
@@ -199,17 +202,22 @@ export async function maintainVectorIndex(
   // Calibrate after optimize, so every row is indexed and the probes see the
   // partitions readers will search.
   const probeStore = vectors as unknown as Partial<RecallProbe>;
-  const grown = record.nprobes != null && !trained
-    && record.rowsAddedSinceCalibration! >= RECALIBRATE_GROWTH * (record.trainedRows ?? after.rowCount);
+  const sinceCalibration = record.rowsAddedSinceCalibration ?? 0;
+  const grown = record.nprobes != null && !trained && sinceCalibration >= RECALIBRATE_GROWTH * after.rowCount;
   if (opts.probes && (trained || grown || record.nprobes == null) && probeStore.vectorSearchIds && probeStore.vectorSearchExactIds) {
+    if (grown) record.rowsAddedSinceCalibration = 0; // a failed attempt waits for the next growth too
     try {
       const queries = await opts.probes();
       if (queries.length > 0) {
         const started = Date.now();
+        const maxNprobes = record.numPartitions ?? Math.max(1, Math.round(Math.sqrt(after.rowCount)));
+        // Between trainings the partitions only gain rows, so the probes needed
+        // never shrink — and a run's probes come mostly from the repos it
+        // changed, so fit alone they could drop the count earlier repos need.
         const c = await calibrateNprobes(probeStore as RecallProbe, queries, {
-          k: 10, target: TARGET_RECALL, maxNprobes: record.numPartitions ?? Math.max(1, Math.round(Math.sqrt(after.rowCount))),
+          k: 10, target: TARGET_RECALL, maxNprobes, minNprobes: grown ? Math.min(record.nprobes!, maxNprobes) : 1,
         });
-        const growth = grown ? `, recalibrated after +${record.rowsAddedSinceCalibration} rows` : '';
+        const growth = grown ? `, recalibrated after +${sinceCalibration} rows` : '';
         Object.assign(record, { nprobes: c.nprobes, calibratedRecall: c.recall, calibrationQueries: queries.length, rowsAddedSinceCalibration: 0 });
         outcome = `${outcome ? `${outcome}; ` : ''}nprobes=${c.nprobes} (recall@10 ${c.recall.toFixed(3)} on ${queries.length} probes, ${Date.now() - started}ms${growth})`;
       }

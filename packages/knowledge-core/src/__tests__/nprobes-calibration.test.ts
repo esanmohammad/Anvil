@@ -92,7 +92,7 @@ describe('nprobes calibration', () => {
     });
   });
 
-  it('maintainVectorIndex records the calibrated probes once per training; readers search with them', async (t) => {
+  it('maintainVectorIndex records the calibrated probes at training; readers search with them', async (t) => {
     await withIndexedStore(t, async (storage) => {
       const v = storage.vectors;
       const farQ = Array.from({ length: 40 }, far);
@@ -107,7 +107,7 @@ describe('nprobes calibration', () => {
       assert.equal(calls, 1);
 
       await maintainVectorIndex(v, storage.blobs, { ...opts, rowsWritten: 0 });
-      assert.equal(calls, 1, 'no recalibration without a new training');
+      assert.equal(calls, 1, 'no recalibration without a new training or growth');
 
       const health = await readVectorIndexHealth(storage.blobs);
       v.setCalibratedNprobes(health?.nprobes);
@@ -119,7 +119,8 @@ describe('nprobes calibration', () => {
     });
   });
 
-  it('recalibrates once rows since the last calibration reach 10% of the trained rows, without retraining', async (t) => {
+  it('recalibrates once rows since the last calibration reach 10% of the table, without retraining', async (t) => {
+    seed = 101; // the vectors don't depend on which tests ran before
     await withIndexedStore(t, async (storage) => {
       const v = storage.vectors;
       let calls = 0;
@@ -134,16 +135,18 @@ describe('nprobes calibration', () => {
       assert.equal(calls, 1, 'below 10%: no recalibration');
       assert.equal(second?.rowsAddedSinceCalibration, small);
 
-      await v.addChunks(rowsFrom('h', small, centers), { skipIndex: true });
-      const third = await maintainVectorIndex(v, storage.blobs, { ...opts, rowsWritten: small });
+      const more = N * 0.07; // 12% of the 1.12·N-row table since the calibration
+      await v.addChunks(rowsFrom('h', more, centers), { skipIndex: true });
+      const third = await maintainVectorIndex(v, storage.blobs, { ...opts, rowsWritten: more });
       assert.equal(calls, 2, 'at 10%: recalibrated');
       assert.equal(third?.trainedAt, first?.trainedAt, 'no retrain');
-      assert.equal(third?.rowsAddedSinceTrain, 2 * small);
+      assert.equal(third?.rowsAddedSinceTrain, small + more);
       assert.equal(third?.rowsAddedSinceCalibration, 0);
     });
   });
 
   it('growth unlike the training data: recalibration restores the recall the fixed partitions lost', async (t) => {
+    seed = 202;
     await withIndexedStore(t, async (storage) => {
       const v = storage.vectors;
       const opts = { log: () => {}, minRows: 100 };
@@ -173,6 +176,52 @@ describe('nprobes calibration', () => {
       const fresh10 = (await measureRecallAtK(store, inNew, 10)).meanRecall;
       assert.ok(fresh10 - stale >= 0.2,
         `recall@10 on the new rows ${stale} → ${fresh10} (nprobes ${before} → ${after?.nprobes})`);
+    });
+  });
+
+  it('a growth recalibration never lowers nprobes, even when the run\'s probes alone would fit fewer', async (t) => {
+    seed = 303;
+    await withIndexedStore(t, async (storage) => {
+      const v = storage.vectors;
+      const opts = { log: () => {}, minRows: 100 };
+      const farQ = Array.from({ length: 40 }, far);
+      const first = await maintainVectorIndex(v, storage.blobs, { ...opts, rowsWritten: N, probes: async () => farQ });
+      const grow = N * 0.2;
+      await v.addChunks(rowsFrom('m', grow, centers), { skipIndex: true });
+      // This run's probes come from in-distribution rows, which need fewer probes.
+      const inData = Array.from({ length: 40 }, (_, i) => near(centers[(i * 7) % CLUSTERS]));
+      const alone = await calibrateNprobes(v as unknown as RecallProbe, inData, { k: 10, target: 0.95, maxNprobes: first!.numPartitions! });
+      assert.ok(alone.nprobes < first!.nprobes!, `in-data probes alone fit ${alone.nprobes} < ${first!.nprobes}`);
+
+      const after = await maintainVectorIndex(v, storage.blobs, { ...opts, rowsWritten: grow, probes: async () => inData });
+      assert.equal(after?.rowsAddedSinceCalibration, 0, 'recalibrated');
+      assert.equal(after?.nprobes, first?.nprobes, 'kept the probes the earlier rows need');
+    });
+  });
+
+  it('a failed growth recalibration is not retried before the next 10%', async (t) => {
+    seed = 404;
+    await withIndexedStore(t, async (storage) => {
+      const v = storage.vectors;
+      let calls = 0;
+      let fail = false;
+      const probes = async () => {
+        calls++;
+        if (fail) throw new Error('embedding gateway rejected a probe');
+        return Array.from({ length: 20 }, far);
+      };
+      const opts = { log: () => {}, minRows: 100, probes };
+      await maintainVectorIndex(v, storage.blobs, { ...opts, rowsWritten: N });
+      fail = true;
+      const grow = N * 0.12;
+      await v.addChunks(rowsFrom('f', grow, centers), { skipIndex: true });
+      const failed = await maintainVectorIndex(v, storage.blobs, { ...opts, rowsWritten: grow });
+      assert.equal(calls, 2);
+      assert.match(failed?.lastError ?? '', /calibration failed/);
+      assert.equal(failed?.rowsAddedSinceCalibration, 0);
+
+      await maintainVectorIndex(v, storage.blobs, { ...opts, rowsWritten: N * 0.05 });
+      assert.equal(calls, 2, 'not retried before another 10%');
     });
   });
 });
