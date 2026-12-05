@@ -677,8 +677,17 @@ edges between repos. Exported only; `buildKB` doesn't call it.
   every other repo's `exposes`. `normalizeIdentifier` (lowercase,
   collapse separators, strip version prefixes, normalize path params)
   enables fuzzy matching.
-- **Phase B** — LLM gap-fill for orphan repos (no detected edges), with
-  the same model choice as the profiler.
+- **Phase B** — LLM gap-fill for orphan repos, with the same model choice
+  as the profiler. An orphan is a repo no edge reaches: Phase A's, or the
+  code-signal cross-repo edges the indexer passes as `knownEdges`. Orphans go
+  out 25 at a time from one domain, each batch with up to 40 other repos of
+  that domain (connected ones first), 4 calls at once, so every reply fits the
+  8k-token output limit (one call for all 921 orphans of a 1,687-repo index
+  was cut off and parsed to no edges). A reply cut off anyway keeps its
+  complete edges and is logged. Each batch's answer is stored in
+  `service_mesh_answers.json`, keyed by a hash of model + prompt, so an
+  unchanged batch is not asked again next run; a failed batch is, and only
+  if every batch fails does Phase B report a failure.
 
 Returns `CrossRepoEdge[]` to feed into `ProjectGraphBuilder`.
 

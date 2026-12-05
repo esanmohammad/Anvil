@@ -438,6 +438,8 @@ export class KnowledgeIndexer {
               log(m);
               report({ phase: 'service-mesh', message: m, percent: 82, etaSeconds: -1 });
             },
+            knownEdges: allCrossEdges, // the code-signal edges above
+            blobs: storage.blobs,
           });
           if (meshEdges.length > 0) {
             for (const e of meshEdges) allCrossEdges.push(e);
