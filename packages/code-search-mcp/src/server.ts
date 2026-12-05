@@ -27,8 +27,8 @@ import {
   getBlobStore,
   readVectorIndexHealth,
   indexFromPath,
-  getRetriever,
   invalidateRetriever,
+  refreshRetriever,
   KnowledgeIndexer,
   type KnowledgeConfig,
 } from '@esankhan3/anvil-knowledge-core';
@@ -423,8 +423,8 @@ function sendToWorker(w: import('node:cluster').Worker | undefined, msg: Primary
   try { w?.send(msg); } catch { /* worker died — respawn handles it */ }
 }
 
-/** Primary → all workers: drop cached retrievers after a successful index,
- *  then have them rebuild their search. */
+/** Primary → all workers: the index is ready; then each worker swaps in a
+ *  search for the new index, one at a time, serving the old one until then. */
 function broadcastInvalidate(project: string): void {
   const msg: InvalidateMsg = { type: 'csm:invalidate', project };
   for (const w of Object.values(cluster.workers ?? {})) sendToWorker(w, msg);
@@ -547,8 +547,6 @@ function runClusterPrimary(ctx: ServerContext, workerCount: number): void {
 let ipcSeq = 0;
 const pendingIndexRequests = new Map<number, { resolve: (r: Record<string, unknown>) => void; reject: (e: Error) => void }>();
 const pendingRateRequests = new Map<number, (d: RateDecision) => void>();
-// The latest retriever drop; a warm-up rebuilds only after it finished.
-let invalidation: Promise<void> = Promise.resolve();
 
 /** Worker: forward a POST /index body to the primary and await its result. */
 function forwardIndexToPrimary(body: IndexRequestBody): Promise<Record<string, unknown>> {
@@ -596,12 +594,13 @@ function registerWorkerIpc(ctx: ServerContext): void {
       pendingRateRequests.delete(msg.id);
       pending?.({ ok: msg.ok, retryAfterSec: msg.retryAfterSec });
     } else if (msg?.type === 'csm:invalidate') {
-      invalidation = invalidateRetriever(msg.project).catch(() => { /* next query rebuilds */ });
+      // The search is swapped on this worker's warm-up, in turn, and keeps
+      // serving until then; dropping it here held every worker's searches
+      // for a rebuild at once.
       if (msg.project === ctx.projectName) ctx.indexReady = true;
     } else if (msg?.type === 'csm:warm') {
       const warmed: WarmedMsg = { type: 'csm:warmed', id: msg.id };
-      void invalidation
-        .then(() => getRetriever(msg.project, resolvedKnowledgeConfig()))
+      void refreshRetriever(msg.project, resolvedKnowledgeConfig())
         .then(() => log.info('Search warmed after reindex'))
         .catch((err) => log.warn(`Search warm-up failed (the next query rebuilds): ${err instanceof Error ? err.message : String(err)}`))
         .finally(() => { if (process.connected) process.send?.(warmed); });

@@ -96,14 +96,14 @@ describe('resolveStorage().vectors — real LanceDB round-trip (P0b wiring)', ()
     const base = join(tmpdir(), `kc-vec-cache-${randomBytes(6).toString('hex')}`);
     mkdirSync(base, { recursive: true });
     try {
-      const storage = resolveStorage('p', {
+      const config = {
         ...baseConfig,
         storage: {
-          blob: { backend: 'fs', basePath: base },
-          cache: { dir: join(base, 'cache'), maxBytes: 64 * 1024 * 1024, mode: 'ram' },
+          blob: { backend: 'fs' as const, basePath: base },
+          cache: { dir: join(base, 'cache'), maxBytes: 64 * 1024 * 1024, mode: 'ram' as const },
         },
-      });
-      const v = storage.vectors;
+      };
+      const v = resolveStorage('p', config).vectors;
       await v.init({ healCorrupt: true });
 
       const e1 = new Array(DIM).fill(0); e1[0] = 1;
@@ -117,6 +117,13 @@ describe('resolveStorage().vectors — real LanceDB round-trip (P0b wiring)', ()
       assert.ok(session, 'a bounded cache builds a Session');
       const unused = new lancedb.Session(48n * 1024n * 1024n, 16n * 1024n * 1024n).sizeBytes();
       assert.ok(session.sizeBytes() > unused, `the connection must use the bounded Session (size ${session.sizeBytes()} = unused ${unused})`);
+
+      // A second store (a worker building a search for a new index while the
+      // old one serves) draws on the same caches: the budget bounds the
+      // process, not each store.
+      const second = resolveStorage('p', config).vectors;
+      await second.init();
+      assert.strictEqual((second as unknown as { session?: unknown }).session, session, 'stores share one Session per process');
     } finally {
       rmSync(base, { recursive: true, force: true });
     }

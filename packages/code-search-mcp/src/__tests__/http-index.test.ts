@@ -10,7 +10,7 @@
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { rmSync } from 'node:fs';
+import { readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   BIN, tmp, makeWorkspace, baseEnv, spawnProc, getJson, waitFor, exitWithin, startFakeEmbedder, type FakeEmbedder,
@@ -134,6 +134,10 @@ describe('cluster mode', () => {
       const killed = post(base, JSON.stringify({ path: ws }));
       let indexer = 0;
       await waitFor(() => (indexer = childPid(p.child.pid!, 'index-child')) > 0, 10_000, `an indexer child process\n${p.stderr()}`);
+      if (process.platform === 'linux') {
+        const score = () => readFileSync(`/proc/${indexer}/oom_score_adj`, 'utf8').trim();
+        await waitFor(() => score() === '1000', 10_000, 'the indexer to put itself first for the out-of-memory killer');
+      }
       process.kill(indexer, 'SIGKILL'); // what the kernel's out-of-memory killer does
 
       const res = await killed;
