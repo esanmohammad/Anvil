@@ -237,10 +237,14 @@ claude mcp add --transport http code-search http://search.example.internal:3100/
 | `jwt` | `CODE_SEARCH_AUTH_JWT_SECRET` (HS256), optional `CODE_SEARCH_AUTH_JWT_ISSUER`. `exp` is required; scopes come from the `scope` claim |
 
 **Scale across cores:** `CODE_SEARCH_WORKERS=4` forks four HTTP workers on
-the same port. The primary process does all indexing; workers only serve.
-Status, readiness and rate limits are consistent across workers. Each process
-(the primary and every worker) has its own LanceDB cache, up to about 7 GB by
-default; `CODE_SEARCH_STORAGE_CACHE_MAX_BYTES` caps it per process.
+the same port. The primary process owns all indexing and runs each index in
+a child process, so a heavy run never slows the primary down, and a run that
+dies (killed for memory, say) fails alone: the workers keep serving and the
+next run retries. Workers only serve, and rebuild their search right after each
+index, one worker at a time. Status, readiness and rate limits are consistent
+across workers. Each process (the running index and every worker) has its own
+LanceDB cache, up to about 7 GB by default; `CODE_SEARCH_STORAGE_CACHE_MAX_BYTES`
+caps it per process.
 
 **Per-project access and quotas:** create
 `<dataDir>/projects/acme/project.yaml`:

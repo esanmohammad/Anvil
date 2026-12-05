@@ -125,8 +125,10 @@ The two dynamic URIs are advertised by `registerResourceTemplates()` on
 - Cluster mode (`CODE_SEARCH_WORKERS` > 1, HTTP only) — `node:cluster`
   primary + N workers sharing the port. The primary never serves HTTP;
   it is the sole writer (startup index, scheduled reindex, `POST /index`
-  forwarded by workers over IPC) and broadcasts a retriever invalidate
-  after each index. Workers mirror its indexing state (`csm:state`, so
+  forwarded by workers over IPC), running each index in a child process
+  (`src/index-child.ts`). After each index it broadcasts a retriever
+  invalidate, then has the listening workers rebuild their search one at
+  a time (`csm:warm` → `csm:warmed`). Workers mirror its indexing state (`csm:state`, so
   `/status` / `/ready` / `/admin/api/status` agree on every worker) and
   ask it for rate-limit / quota decisions (`csm:rate`, one window per
   server). See `ARCHITECTURE.md` §3.2.1.
@@ -414,8 +416,12 @@ and 400s invalid JSON / a missing `path`.
 Every index call goes through `trackedIndex(ctx, project, dirPath, opts)`
 which:
 
-1. Sets `ctx.indexing.status = 'indexing'`, pushes a `start` history entry.
-2. Calls `indexFromPath(project, dirPath, { onProgress, onDetailedProgress })`.
+1. Refuses with 409 if a run is already going (the one overlap gate for
+   startup, schedule and `POST /index`); else sets
+   `ctx.indexing.status = 'indexing'`, pushes a `start` history entry.
+2. Calls `indexFromPath(project, dirPath, { onProgress, onDetailedProgress })`;
+   a cluster primary runs it in a child process instead
+   (`indexInChildProcess` → `src/index-child.ts`, progress over IPC).
 3. On success: `lastSuccess`, `lastDurationMs`, push `complete` entry.
 4. On error: `error` field set, push `error` entry, rethrow.
 

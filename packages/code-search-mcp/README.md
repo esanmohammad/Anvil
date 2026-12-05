@@ -263,7 +263,8 @@ The team server binds its port before the first index runs, so health
 probes answer immediately (`/ready` is 503 until the index can serve).
 It serves every `/mcp` request statelessly, which makes restarts free and
 lets it scale across cores with `CODE_SEARCH_WORKERS=N`. In that mode one
-primary does all writes and N workers serve.
+primary does all writes, each index run in a child process it forks, and N
+workers serve.
 
 For stateless pods, vectors can live in S3 or MinIO (`s3://` LanceDB URIs) and
 index artifacts in MongoDB. See [RUNNING.md § Object storage](./RUNNING.md#9-stateless-deployments-object-storage).
