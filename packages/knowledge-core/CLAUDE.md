@@ -144,6 +144,25 @@ store, hybrid retrieval, project graph, structural hashing, repo profiling.
   (`ILIKE` scan until a writer has built it). Columns added
   after a table was created are backfilled in SQL by the next writer
   (`ensureColumns`) — no re-embed.
+- Query executor seam (`src/table-executor.ts`) — the search read methods
+  (`vectorSearch`, `fullTextSearch`, `searchByEntityName` /
+  `searchByEntitySubstring`, `phraseSearch`, `getByIds`,
+  `getChunksByEntity`, `getChunksByFile`, `getStats` / `hasData`) build a
+  `QuerySpec` (`vector` / `fts` / `match` / `phrase` / `scan`, every one
+  with explicit `select` columns, never `vector`) and run it on a
+  `TableExecutor` (`run` → rows as `.toArray()` gives them, `runArrow` →
+  Arrow IPC stream bytes, `listIndices`, `countRows`). `buildQuery(table,
+  spec)` is the only place a spec becomes a LanceDB query; `LocalExecutor`
+  runs it on the store's own table. Filters, the two-query FTS merge,
+  batching, ranking and row → chunk mapping stay in `VectorStore`; write-path
+  methods and the writer-only reads (`getChunkIds`, `getFileRowHashes`,
+  `getVectorsByContentHash`, `vectorSearchExactIds`) use the table directly.
+  `VectorStore.withExecutor(executor)` is a read-only store on any executor
+  that opens no LanceDB connection: `init()` does nothing and write-path
+  methods throw. Wire codecs: `encodeQuerySpec` / `decodeQuerySpec` (spec
+  JSON + the query vector as Float32 bytes) and `arrowToIPC` /
+  `rowsFromIPC`, which use LanceDB's own CommonJS `apache-arrow` (the ESM
+  build's IPC writer writes nothing for LanceDB's tables).
 - `maintainVectorIndex` / `planVectorIndex` / `readVectorIndexHealth`
   (`src/vector-index-maintenance.ts`) — write-path vector-index lifecycle:
   build at `minRows`, retrain once rows written since the last training

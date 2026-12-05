@@ -8,6 +8,7 @@ import type {
   VectorIndexState,
   VectorIndexType,
 } from './storage/ports.js';
+import { LocalExecutor, type TableExecutor } from './table-executor.js';
 
 /** A LanceDB store left 0-byte/truncated by a prior killed-mid-write (OOM /
  *  SIGKILL / ENOSPC). Surfaces as a lance IO / "Invalid range" / generic
@@ -114,9 +115,21 @@ function sharedSession(
   return session;
 }
 
+/** Why a store built by VectorStore.withExecutor refuses write-path methods. */
+function executorOnlyError(): Error {
+  return new Error(
+    '[knowledge-core] this VectorStore reads through a query executor (VectorStore.withExecutor) and holds no LanceDB table: write-path methods need a store opened with a path.',
+  );
+}
+
 export class VectorStore implements VectorStorePort {
   private db: any; // lancedb.Connection
-  private table: any; // lancedb.Table
+  private openedTable: any; // lancedb.Table
+  /** Runs the read methods' queries: a LocalExecutor on the table, or the
+   *  executor given to withExecutor. */
+  private executor?: TableExecutor;
+  /** Built by withExecutor: reads only, no LanceDB connection. */
+  private executorOnly = false;
   private dbPath: string;
   private storageOptions?: Record<string, string>;
   private cacheBudget?: { indexCacheBytes: number; metadataCacheBytes: number };
@@ -151,6 +164,27 @@ export class VectorStore implements VectorStorePort {
     this.indexConfig = indexConfig;
   }
 
+  /** A store whose read methods run through `executor` (e.g. on a table
+   *  another process holds) without opening LanceDB: init() does nothing and
+   *  write-path methods throw. */
+  static withExecutor(executor: TableExecutor): VectorStore {
+    const store = new VectorStore('');
+    store.executor = executor;
+    store.executorOnly = true;
+    return store;
+  }
+
+  /** The LanceDB table, for write-path methods and the writer-only reads. */
+  private get table(): any {
+    if (this.executorOnly) throw executorOnlyError();
+    return this.openedTable;
+  }
+
+  private set table(table: any) {
+    this.openedTable = table;
+    this.executor = table ? new LocalExecutor(table) : undefined;
+  }
+
   /** True when dbPath is a local filesystem path (no `scheme://`). */
   private get isLocal(): boolean {
     return !/^[a-z0-9]+:\/\//i.test(this.dbPath);
@@ -174,6 +208,10 @@ export class VectorStore implements VectorStorePort {
    *  the table and start fresh — the caller rebuilds it from the chunk files. NEVER
    *  pass this on a read/search path: a reader must not delete the index. */
   async init(opts?: { healCorrupt?: boolean }): Promise<void> {
+    if (this.executorOnly) {
+      if (opts?.healCorrupt) throw executorOnlyError();
+      return;
+    }
     let lancedb: typeof import('@lancedb/lancedb');
     try {
       lancedb = await import('@lancedb/lancedb');
@@ -486,21 +524,22 @@ export class VectorStore implements VectorStorePort {
       nprobes?: number;
     },
   ): Promise<ScoredChunk[]> {
-    if (!this.table) return [];
+    if (!this.executor) return [];
     // nprobes = IVF partitions scanned per query (no-op on a flat/un-indexed
     // table). Higher = better recall, more work. Precedence: this call's
     // value, `indexConfig` (IVF_PQ / S3 deployments), the env override, the
     // writer-calibrated value, the default.
     // refineFactor (IVF_PQ only) re-ranks the top nprobes·refine candidates
     // with exact distance against the retained raw vectors (ADR §5.5).
-    let query = this.table
-      .search(queryEmbedding)
-      .select([...CHUNK_COLUMNS, '_distance'])
-      .limit(opts?.limit ?? 20)
-      .nprobes(opts?.nprobes ?? this.indexConfig?.nprobes ?? ENV_NPROBES ?? this.calibratedNprobes ?? DEFAULT_NPROBES);
-    if (this.indexConfig?.refineFactor) query = query.refineFactor(this.indexConfig.refineFactor);
-    if (opts?.filter) query = query.where(opts.filter);
-    const results = await query.toArray();
+    const results = await this.executor.run({
+      kind: 'vector',
+      vector: Float32Array.from(queryEmbedding),
+      select: [...CHUNK_COLUMNS, '_distance'],
+      limit: opts?.limit ?? 20,
+      nprobes: opts?.nprobes ?? this.indexConfig?.nprobes ?? ENV_NPROBES ?? this.calibratedNprobes ?? DEFAULT_NPROBES,
+      refineFactor: this.indexConfig?.refineFactor,
+      where: opts?.filter,
+    });
     return results.map((r: any) => ({
       chunk: rowToChunk(r),
       score: r._distance != null ? 1 / (1 + r._distance) : 0.5,
@@ -526,11 +565,8 @@ export class VectorStore implements VectorStorePort {
 
   /** Full-text BM25 search (LanceDB built-in FTS) */
   async fullTextSearch(queryText: string, limit: number = 20, filter?: string): Promise<ScoredChunk[]> {
-    if (!this.table) return [];
+    if (!this.executor) return [];
     try {
-      // Apply the same repo filter as vectorSearch — without it, BM25 results
-      // leak across repos even when the caller scoped to specific repos.
-      const run = (q: any) => (filter ? q.where(filter) : q).toArray();
       // FTS rows carry `_score` on this binding (0.27.x); `_relevance_score`
       // is the legacy field name — reading only that flattened every BM25
       // score to the 0.5 fallback.
@@ -541,7 +577,11 @@ export class VectorStore implements VectorStorePort {
       // triggerToWebType) and outrank the definition.
       const splitQuery = splitIdentifiers(queryText.replace(/[A-Za-z0-9]*_[A-Za-z0-9_]*/g, ' '));
       const useSplit = /[A-Za-z0-9]/.test(splitQuery) && (await this.hasIndex('contentSplit_idx'));
-      const original = run(this.table.search(queryText, 'fts', 'contextualizedContent').select(FTS_COLUMNS).limit(limit));
+      // `where`: the same repo filter as vectorSearch — without it, BM25
+      // results leak across repos even when the caller scoped to specific repos.
+      const original = this.executor.run({
+        kind: 'fts', text: queryText, column: 'contextualizedContent', select: FTS_COLUMNS, limit, where: filter,
+      });
       let results: Array<{ row: any; score: number }>;
       if (useSplit) {
         // Original tokens on the original column, identifier parts on the
@@ -551,14 +591,12 @@ export class VectorStore implements VectorStorePort {
         // that cost ~1.5× their sum at 1M rows. A single identifier matches
         // by parts only where all of them occur — `getUserById` reaches
         // `getUserByIdOrThrow`, not every row with a `get…` and an `…Id`.
-        const { MatchQuery, Operator } = await import('@lancedb/lancedb');
         const single = !/\s/.test(queryText.trim());
         const [a, b] = await Promise.all([
           original,
-          run(this.table.query()
-            .fullTextSearch(new MatchQuery(splitQuery, 'contentSplit', single ? { operator: Operator.And } : undefined))
-            .select(FTS_COLUMNS)
-            .limit(limit)),
+          this.executor.run({
+            kind: 'match', text: splitQuery, column: 'contentSplit', and: single, select: FTS_COLUMNS, limit, where: filter,
+          }),
         ]);
         const byId = new Map<string, { row: any; score: number }>();
         for (const r of [...a, ...b]) {
@@ -588,7 +626,7 @@ export class VectorStore implements VectorStorePort {
 
   private async hasIndex(name: string): Promise<boolean> {
     this.indexNames ??= (async () => {
-      const indexes: Array<{ name: string }> = await this.table.listIndices();
+      const indexes = await this.executor!.listIndices();
       return new Set(indexes.map((i) => i.name));
     })().catch(() => new Set<string>());
     return (await this.indexNames).has(name);
@@ -599,12 +637,12 @@ export class VectorStore implements VectorStorePort {
    *  retrieval candidate even when vector and BM25 both rank it outside their
    *  top-50 (the literal-recall gap vs trigram engines). */
   async searchByEntityName(names: string[], limit: number = 20, filter?: string): Promise<ScoredChunk[]> {
-    if (!this.table || names.length === 0) return [];
+    if (!this.executor || names.length === 0) return [];
     const esc = (s: string) => s.replace(/'/g, "''");
     const nameCond = `entityName IN (${names.map((n) => `'${esc(n)}'`).join(',')})`;
     const where = filter ? `(${nameCond}) AND (${filter})` : nameCond;
     try {
-      const results = await this.table.query().where(where).select(CHUNK_COLUMNS).limit(limit).toArray();
+      const results = await this.executor.run({ kind: 'scan', where, select: CHUNK_COLUMNS, limit });
       return results.map((r: any) => ({
         chunk: rowToChunk(r),
         score: 1,
@@ -624,28 +662,22 @@ export class VectorStore implements VectorStorePort {
    *  ~140ms at 1.15M rows, the slowest search tier before the index. Results
    *  ranked exact > prefix > infix, then shorter names (tighter match) first. */
   async searchByEntitySubstring(query: string, limit: number = 20, filter?: string): Promise<ScoredChunk[]> {
-    if (!this.table || query.length === 0) return [];
+    if (!this.executor || query.length === 0) return [];
     const q = query.toLowerCase();
     try {
       // Over-fetch so the JS ranking below sees enough candidates to prefer
       // exact/prefix matches over incidental infix hits.
       let rows: any[];
       if (query.length >= 3 && (await this.hasIndex('entityName_ngram_idx'))) {
-        const { MatchQuery, Operator } = await import('@lancedb/lancedb');
-        let fq = this.table.query()
-          .fullTextSearch(new MatchQuery(query, 'entityName', { operator: Operator.And }))
-          .select(FTS_COLUMNS)
-          .limit(limit * 4);
-        if (filter) fq = fq.where(filter);
-        rows = (await fq.toArray()).filter((r: any) => (r.entityName ?? '').toLowerCase().includes(q));
+        rows = (await this.executor.run({
+          kind: 'match', text: query, column: 'entityName', and: true, select: FTS_COLUMNS, limit: limit * 4, where: filter,
+        })).filter((r: any) => (r.entityName ?? '').toLowerCase().includes(q));
       } else {
         const esc = query.replace(/'/g, "''").replace(/([%_\\])/g, '\\$1');
         const cond = `entityName ILIKE '%${esc}%'`;
-        rows = await this.table.query()
-          .where(filter ? `(${cond}) AND (${filter})` : cond)
-          .select(CHUNK_COLUMNS)
-          .limit(limit * 4)
-          .toArray();
+        rows = await this.executor.run({
+          kind: 'scan', where: filter ? `(${cond}) AND (${filter})` : cond, select: CHUNK_COLUMNS, limit: limit * 4,
+        });
       }
       const rank = (name: string): number => {
         const n = name.replace(/\$\d+$/, '').toLowerCase();
@@ -672,13 +704,11 @@ export class VectorStore implements VectorStorePort {
    *  instead of a bag of tokens. Requires the FTS index built withPosition;
    *  until the next reindex provides that, this returns [] (non-fatal). */
   async phraseSearch(queryText: string, limit: number = 20, filter?: string): Promise<ScoredChunk[]> {
-    if (!this.table) return [];
+    if (!this.executor) return [];
     try {
-      const lancedb = await import('@lancedb/lancedb');
-      const pq = new (lancedb as any).PhraseQuery(queryText, 'contextualizedContent');
-      let q = this.table.query().fullTextSearch(pq).select(FTS_COLUMNS).limit(limit);
-      if (filter) q = q.where(filter);
-      const results = await q.toArray();
+      const results = await this.executor.run({
+        kind: 'phrase', text: queryText, column: 'contextualizedContent', select: FTS_COLUMNS, limit, where: filter,
+      });
       return results.map((r: any) => ({
         chunk: rowToChunk(r),
         score: r._score ?? r._relevance_score ?? 0.5,
@@ -692,13 +722,11 @@ export class VectorStore implements VectorStorePort {
 
   /** Get specific chunks by their IDs */
   async getByIds(ids: string[]): Promise<CodeChunk[]> {
-    if (!this.table || ids.length === 0) return [];
+    if (!this.executor || ids.length === 0) return [];
     const filter = ids.map((id) => `id = '${id.replace(/'/g, "''")}'`).join(' OR ');
     try {
-      // `.query().where()` — NOT the legacy `.filter()`, which is a no-op on this
-      // binding (silently returns nothing). With the scalar index on `id` this is
-      // an indexed lookup, not a scan.
-      const results = await this.table.query().where(filter).select(CHUNK_COLUMNS).toArray();
+      // With the scalar index on `id` this is an indexed lookup, not a scan.
+      const results = await this.executor.run({ kind: 'scan', where: filter, select: CHUNK_COLUMNS });
       return results.map((r: any) => rowToChunk(r));
     } catch {
       return [];
@@ -710,7 +738,8 @@ export class VectorStore implements VectorStorePort {
   async getChunksByEntity(
     lookups: Array<{ repoName: string; filePath: string; entityName?: string }>,
   ): Promise<ScoredChunk[]> {
-    if (!this.table || lookups.length === 0) return [];
+    const executor = this.executor;
+    if (!executor || lookups.length === 0) return [];
     const esc = (s: string) => s.replace(/'/g, "''");
     const conditions = lookups.map((l) => {
       const base = `repoName = '${esc(l.repoName)}' AND filePath = '${esc(l.filePath)}'`;
@@ -733,10 +762,9 @@ export class VectorStore implements VectorStorePort {
         batches.push(conditions.slice(i, i + batchSize).join(' OR '));
       }
       const perBatch = await Promise.all(
-        // `.query().where()` — the legacy `.filter()` is a no-op on this binding
-        // (this is why graph expansion silently returned nothing). The scalar
-        // indexes on repoName/filePath/entityName make each an indexed lookup.
-        batches.map((batch) => this.table.query().where(batch).select(CHUNK_COLUMNS).limit(batchSize * 2).toArray()),
+        // The scalar indexes on repoName/filePath/entityName make each an
+        // indexed lookup.
+        batches.map((batch) => executor.run({ kind: 'scan', where: batch, select: CHUNK_COLUMNS, limit: batchSize * 2 })),
       );
       return perBatch.flat().map((r: any) => ({
         chunk: rowToChunk(r),
@@ -753,14 +781,12 @@ export class VectorStore implements VectorStorePort {
     repoName: string,
     filePath: string,
   ): Promise<Array<{ id: string; content: string; entityName: string; tokens: number }>> {
-    if (!this.table) return [];
+    if (!this.executor) return [];
     const esc = (s: string) => s.replace(/'/g, "''");
     try {
-      // `.query().where()` — see getByIds; `.filter()` is a no-op on this binding.
-      const results = await this.table
-        .query()
-        .where(`repoName = '${esc(repoName)}' AND filePath = '${esc(filePath)}'`)
-        .toArray();
+      const results = await this.executor.run({
+        kind: 'scan', where: `repoName = '${esc(repoName)}' AND filePath = '${esc(filePath)}'`, select: CHUNK_COLUMNS,
+      });
       return results.map((r: any) => ({
         id: r.id,
         content: r.content,
@@ -822,9 +848,9 @@ export class VectorStore implements VectorStorePort {
 
   /** Get index statistics */
   async getStats(): Promise<{ rowCount: number } | null> {
-    if (!this.table) return null;
+    if (!this.executor) return null;
     try {
-      const count = await this.table.countRows();
+      const count = await this.executor.countRows();
       return { rowCount: count };
     } catch {
       return null;
