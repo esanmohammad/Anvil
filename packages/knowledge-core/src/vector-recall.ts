@@ -48,14 +48,15 @@ export async function measureRecallAtK(
   return { k, queries: n, meanRecall: n > 0 ? sum / n : 1, minRecall: n > 0 ? min : 1 };
 }
 
-/** The fewest IVF probes whose mean recall@k over `queries` reaches `target`
- *  (recall rises with probes, so a binary search over 1..maxNprobes). The
- *  exact baseline is computed once per query. When even `maxNprobes` misses
- *  the target (quantization loss), returns `maxNprobes` with its recall. */
+/** The fewest IVF probes, at least `minNprobes` (default 1), whose mean
+ *  recall@k over `queries` reaches `target` (recall rises with probes, so a
+ *  binary search over minNprobes..maxNprobes). The exact baseline is computed
+ *  once per query. When even `maxNprobes` misses the target (quantization
+ *  loss), returns `maxNprobes` with its recall. */
 export async function calibrateNprobes(
   store: RecallProbe,
   queries: number[][],
-  opts: { k: number; target: number; maxNprobes: number },
+  opts: { k: number; target: number; maxNprobes: number; minNprobes?: number },
 ): Promise<{ nprobes: number; recall: number }> {
   const exact: string[][] = [];
   for (const q of queries) exact.push(await store.vectorSearchExactIds(q, opts.k));
@@ -69,7 +70,7 @@ export async function calibrateNprobes(
   };
   let best = { nprobes: opts.maxNprobes, recall: await recallAt(opts.maxNprobes) };
   if (best.recall < opts.target) return best;
-  let lo = 1;
+  let lo = Math.max(1, Math.min(opts.minNprobes ?? 1, opts.maxNprobes));
   let hi = opts.maxNprobes;
   while (lo < hi) {
     const mid = Math.floor((lo + hi) / 2);
