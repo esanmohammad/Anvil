@@ -1,6 +1,7 @@
 /**
  * Cluster status: every search worker's memory (process.memoryUsage()) shows
- * in /admin/api/status, whichever worker answers.
+ * in /admin/api/status, whichever worker answers; without
+ * CODE_SEARCH_SEARCH_HOST=1 there is no search host in status or metrics.
  */
 
 import { describe, it, before, after } from 'node:test';
@@ -35,6 +36,9 @@ describe('cluster status', () => {
         assert.ok(w.rss > 0 && w.heapUsed > 0, JSON.stringify(w));
         assert.ok(w.external >= 0 && w.arrayBuffers >= 0, JSON.stringify(w));
       }
+      // No search host unless CODE_SEARCH_SEARCH_HOST=1.
+      assert.equal((await getJson(`${base}/admin/api/status`)).body.searchHost, undefined);
+      assert.doesNotMatch(await (await fetch(`${base}/metrics`)).text(), /search_host/);
     } finally {
       p.child.kill('SIGTERM');
       await exitWithin(p, 5_000);
