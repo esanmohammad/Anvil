@@ -142,7 +142,7 @@ describe('maintainVectorIndex — real LanceDB', () => {
     });
   });
 
-  it('builds, counts rows since training, retrains at the ratio and resets', async (t) => {
+  it('builds, counts rows since training, retrains at the default ratio (30%) and resets', async (t) => {
     await withStore(t, async ({ storage }) => {
       const v = storage.vectors;
       await v.addChunks(rows(200), { skipIndex: true });
@@ -152,16 +152,16 @@ describe('maintainVectorIndex — real LanceDB', () => {
       assert.equal(built?.rowsAddedSinceTrain, 0);
       assert.equal(built?.indexType, 'IVF_FLAT');
 
-      await v.addChunks(rows(100), { skipIndex: true });
-      const grown = await maintainVectorIndex(v, storage.blobs, { ...quiet, rowsWritten: 100 });
-      assert.equal(grown?.rowsAddedSinceTrain, 100);
+      await v.addChunks(rows(50), { skipIndex: true });
+      const grown = await maintainVectorIndex(v, storage.blobs, { ...quiet, rowsWritten: 50 });
+      assert.equal(grown?.rowsAddedSinceTrain, 50);
       assert.equal(grown?.trainedRows, 200);
-      assert.equal(grown?.trainedAt, built?.trainedAt, 'no retrain below the ratio');
+      assert.equal(grown?.trainedAt, built?.trainedAt, 'no retrain below the ratio (25%)');
 
-      await v.addChunks(rows(100), { skipIndex: true });
-      const retrained = await maintainVectorIndex(v, storage.blobs, { ...quiet, rowsWritten: 100 });
-      assert.equal(retrained?.trainedRows, 400, 'retrained on the whole table');
-      assert.equal(retrained?.numPartitions, 20); // round(√400)
+      await v.addChunks(rows(20), { skipIndex: true });
+      const retrained = await maintainVectorIndex(v, storage.blobs, { ...quiet, rowsWritten: 20 });
+      assert.equal(retrained?.trainedRows, 270, 'retrained on the whole table at 35%');
+      assert.equal(retrained?.numPartitions, 16); // round(√270)
       assert.equal(retrained?.rowsAddedSinceTrain, 0);
       assert.equal(retrained?.retrainStartedAt, undefined);
       assert.deepEqual(await readVectorIndexHealth(storage.blobs), retrained, 'record persisted');

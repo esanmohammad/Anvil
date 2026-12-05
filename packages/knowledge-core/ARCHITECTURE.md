@@ -397,7 +397,7 @@ existing centroids. `optimize()` rewrites every index each call (several GB at
 default 1, are pruned), so a writer run that wrote, deleted and trained
 nothing, and left no row unindexed (`hasUnindexedRows`), skips it. The writer counts rows written since the last training and
 retrains in place (`createIndex(..., { replace: true })`) once that reaches
-`trainedRows × CODE_SEARCH_VECTOR_RETRAIN_RATIO` (default 1; 0 disables), when
+`trainedRows × CODE_SEARCH_VECTOR_RETRAIN_RATIO` (default 0.3; 0 disables), when
 the configured index type changes, or once for an index with no training
 record. Training + health are recorded in `vector_index.json`.
 
@@ -406,20 +406,40 @@ grow as √rows, so a fixed count probes an ever smaller share, and short
 queries (identifiers, a few words) embed away from code chunks — their nearest
 centroids are often not where their nearest neighbours are (measured on the
 bench corpus: recall@10 0.99 at 10 of 164 probes for chunk-vector queries,
-0.58 for real queries). After each (re)training, once rows written since the
-last calibration reach 10% of the table (`optimize()` files new rows under the
-existing centroids, so rows unlike the training data, e.g. new repos, spread
-over partitions their queries don't probe: recall on such rows fell to 0.61
-after 0.9× growth in a test, well before the 2× retrain; rewritten rows count
-too, and a failed attempt waits for the next 10%), or once for an index never
-calibrated — `maintainVectorIndex` embeds ~100 query-like probes sampled by the
-embed run (entity names, the names split into words, comment lines) and
-`calibrateNprobes` binary-searches the fewest probes whose mean recall@10 vs an
-exact scan (`bypassVectorIndex`) reaches 0.95 — between trainings never fewer
-than the current count, since partitions only gain rows and a run's probes come
-mostly from the repos it changed. Readers take it from
-`vector_index.json`; precedence: index config `nprobes` →
-`CODE_SEARCH_VECTOR_NPROBES` → calibrated → 40.
+0.58 for real queries). `maintainVectorIndex` calibrates afresh after each
+(re)training, when the calibration method or probe-query set changed
+(`calibrationKey`), or for an index never calibrated. It calibrates again on
+the first run after a server start (`freshCalibration`, which code-search-mcp
+passes until a run completes) — afresh with real queries, else never below
+the current count — and once rows written since the last calibration reach 10% of the table
+(`optimize()` files new rows under the existing centroids, so rows unlike the
+training data, e.g. new repos, spread over partitions their queries don't
+probe: recall on such rows fell to 0.61 after 0.9× growth in a test, well
+before a retrain; rewritten rows count too, and a failed attempt waits for the
+next 10%) — then never below the current count, since partitions only gain
+rows and sampled probes come mostly from the repos a run changed.
+
+The probe queries are the real search queries in `calibration_queries.json`
+(a JSON array of strings in the project's blob store, e.g.
+`<dataDir>/kb/<project>/calibration_queries.json`), when present, else ~100
+query-like texts the embed run samples (entity names, the names split into
+words, comment lines). `calibrateNprobes` measures their mean recall@10 against
+an exact scan (`bypassVectorIndex`; the scans run 4 at a time so they share
+reads) up a ladder of probe counts — 1, then ×√2 a step — and stops at the
+knee: the fewest probes with recall ≥ 0.90 where doubling the probes adds less
+than 2 points; else at the fewest reaching 0.95 (bisected within the last
+step), which caps the count; else at every partition. Recall never falls as
+probes rise, so nothing past one doubling above the answer is measured. On
+dtsl-org (2.16M rows, 1,373 partitions) 16 real queries measured 0.90 at 70
+probes, 0.93 at 100, 0.96 at 150, 200 and 300, and 0.97 at 474; the rule picks
+150, where the sampled probes' 0.95 had needed 474. The record keeps the count,
+its reason (`knee`/`target`/`floor`/`max`), the curve (recall and ms per query
+at each count measured) and the key; the log line shows them, plus the recall
+at `CODE_SEARCH_VECTOR_NPROBES` when that pins the count. Readers take the
+count from `vector_index.json` only when its key is of the current method
+(`calibratedNprobes`); precedence: index config `nprobes` →
+`CODE_SEARCH_VECTOR_NPROBES` → calibrated → 150 (LanceDB caps it at the
+partition count).
 
 ## 11. Reranker (`src/reranker.ts`)
 

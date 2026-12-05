@@ -21,15 +21,21 @@ function isCorruptVectorStore(err: unknown): boolean {
 }
 
 /** IVF partitions probed per vector query. The writer calibrates it per index
- *  (vector_index.json: the fewest probes reaching the target recall on
- *  query-like probes) and readers apply it via setCalibratedNprobes.
+ *  (vector_index.json: the knee of the recall curve on probe queries, see
+ *  maintainVectorIndex) and readers apply it via setCalibratedNprobes.
  *  CODE_SEARCH_VECTOR_NPROBES overrides it — e.g. to trade recall for latency
- *  on a VM without a redeploy; DEFAULT_NPROBES applies when there is neither.
- *  No effect until the IVF index exists (ensureVectorIndex). */
+ *  on a VM without a redeploy; DEFAULT_NPROBES applies when there is neither
+ *  (no calibration yet, or one by an older method). LanceDB caps it at the
+ *  partition count. No effect until the IVF index exists (ensureVectorIndex). */
 const ENV_NPROBES = parseInt(process.env.CODE_SEARCH_VECTOR_NPROBES ?? '', 10) > 0
   ? parseInt(process.env.CODE_SEARCH_VECTOR_NPROBES ?? '', 10)
   : undefined;
-const DEFAULT_NPROBES = 40;
+const DEFAULT_NPROBES = 150;
+
+/** The probe count CODE_SEARCH_VECTOR_NPROBES pins for every query, if any. */
+export function pinnedNprobes(): number | undefined {
+  return ENV_NPROBES;
+}
 
 /** Insert a space at camelCase / PascalCase / acronym boundaries
  *  (`parseHTTPResponse` → `parse HTTP Response`) so identifier parts become

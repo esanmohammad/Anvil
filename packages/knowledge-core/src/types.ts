@@ -112,16 +112,27 @@ export interface VectorIndexHealth {
   /** Rows written since `nprobes` was last calibrated. Absent on records from
    *  before it was tracked, where calibration happened at the last training. */
   rowsAddedSinceCalibration?: number;
-  /** IVF probes per query, calibrated at the last training (and again after
-   *  growth, see RECALIBRATE_GROWTH): the fewest whose
-   *  recall@10 against an exact scan reaches the target on query-like probes
-   *  (short identifier / NL texts, which embed away from code chunks, so a
-   *  probe count fit to chunk-like queries would under-probe). Readers use it
-   *  unless CODE_SEARCH_VECTOR_NPROBES or the index config sets one. */
+  /** IVF probes per query, calibrated at the last training, server start,
+   *  change of method or probe queries, and after growth (see
+   *  maintainVectorIndex): the knee of the recall@10 curve (against an exact
+   *  scan) on the probe queries — the real queries in calibration_queries.json,
+   *  else query-like texts from chunks (short identifier / NL texts, which
+   *  embed away from code chunks, so a probe count fit to chunk-like queries
+   *  would under-probe). Readers use it when `calibrationKey` is of the
+   *  current method, unless CODE_SEARCH_VECTOR_NPROBES or the index config
+   *  sets one. */
   nprobes?: number;
   /** That recall@10, and how many probe queries measured it. */
   calibratedRecall?: number;
   calibrationQueries?: number;
+  /** Why that count (NprobesCalibration.reason). */
+  calibrationReason?: 'knee' | 'target' | 'floor' | 'max';
+  /** Recall@10 and ms per query at each probe count the calibration measured. */
+  calibrationCurve?: Array<{ nprobes: number; recall: number; ms: number }>;
+  /** The calibration method and probe-query source the count came from
+   *  (`<method>:real-<hash>` or `<method>:sampled`). Absent on records from
+   *  before the knee method. */
+  calibrationKey?: string;
   checkedAt: string;
   lastError?: string;
 }

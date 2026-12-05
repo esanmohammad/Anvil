@@ -334,6 +334,31 @@ From an agent, the `index_status` tool reports chunks per repo, the
 embedder, the last index time and vector-index health: unindexed rows and
 the auto-calibrated IVF partitions probed per query.
 
+**Probes per query (`nprobes`) are set automatically.** The indexer measures
+vector recall@10 against an exact search at rising probe counts and picks the
+knee: the fewest probes with recall of at least 0.90 where doubling them
+would add less than 2 points, and never more than the fewest that reach
+0.95. It recalibrates on the first index run after each server start, every
+10% of rows written, and after each retrain (by default at 30% of rows
+written). Until a calibration has run, queries use 150 probes. The index log
+line shows the choice and the recall curve, e.g.
+`nprobes=150 (target, recall@10 0.960 on 16 real queries, …; curve … 104:0.93/… 150:0.96/… 210:0.96/…)`.
+
+Calibrate on real queries for the best fit: put a JSON array of search
+queries your users type (natural language and identifiers, ideally 50 or
+more) in `<dataDir>/kb/<project>/calibration_queries.json`, e.g.
+`["retry failed webhook deliveries with backoff", "RetryPolicy", "unsubscribe handler"]`.
+The next index run recalibrates on them, and again whenever the file changes;
+each server start then measures afresh, so the count can also go down.
+Without it, query-like texts sampled from the code are used; short
+identifiers among them make that sample harder than typical queries, so it
+tends to pick more probes than real queries need, and between retrains a
+recalibration can only raise the count.
+
+`CODE_SEARCH_VECTOR_NPROBES` pins a count and overrides all of this; the log
+line then also shows the recall at the pinned count. Remove it to go back to
+the automatic value.
+
 **Common problems:**
 
 | Symptom | Fix |
@@ -344,7 +369,7 @@ the auto-calibrated IVF partitions probed per query.
 | The CLI and the MCP client see different results | They're using different project names. Pass the same `--project` to both. |
 | Exit status 2 at startup | An unknown flag or invalid value. The message names it. |
 | `/ready` stays 503 | The first index is still running. Watch `GET /status` or the server log. |
-| Slow natural-language queries under load on a very large index | Cap probes per query with `CODE_SEARCH_VECTOR_NPROBES` (e.g. 10–15% of the partition count shown by `index_status`). This trades a little recall for throughput. |
+| Slow natural-language queries under load on a very large index | Add real queries in `calibration_queries.json` (see above), so the automatic count fits them. If still too slow, cap probes per query with `CODE_SEARCH_VECTOR_NPROBES` (e.g. 10–15% of the partition count shown by `index_status`): this trades recall for throughput, and the index log shows how much. |
 
 **Start over:** `code-search reset --project acme` deletes that project's
 index. Nothing outside `<dataDir>/<project>` is touched.
@@ -380,7 +405,7 @@ Every setting is also a flag: `--<dotted.path> <value>`, e.g.
 | Variable (`CODE_SEARCH_…`) | Default | Purpose |
 |---|---|---|
 | `RETRIEVAL_MAX_CHUNKS` / `RETRIEVAL_MAX_TOKENS` | `8` / `12000` | Size of each answer |
-| `VECTOR_NPROBES` | auto-calibrated | Fixed IVF partitions probed per query |
+| `VECTOR_NPROBES` | auto-calibrated (150 until calibrated) | Fixed IVF partitions probed per query |
 | `RRF_K` | `10` | Rank-fusion constant |
 
 ### Indexing and storage
@@ -393,7 +418,7 @@ Every setting is also a flag: `--<dotted.path> <value>`, e.g.
 | `INDEXING_DEBOUNCE_MS` | `500` | Daemon watcher debounce |
 | `CHUNKING_MAX_TOKENS` | `500` | Chunk size cap |
 | `INDEX_CONCURRENCY` | auto | Repositories processed in parallel |
-| `VECTOR_RETRAIN_RATIO` | `1` | Retrain the vector index after this much growth (`0` = never) |
+| `VECTOR_RETRAIN_RATIO` | `0.3` | Retrain the vector index once rows written since its training reach this share of it (`0` = never) |
 | `LANCE_RETENTION_HOURS` | `1` | How long superseded index versions are kept |
 | `STORAGE_*` | local disk | See [step 9](#9-stateless-deployments-object-storage) |
 | `GITHUB_TOKEN` | none | For `github:` sources |
