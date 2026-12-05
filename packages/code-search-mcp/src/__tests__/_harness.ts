@@ -6,10 +6,11 @@
  * reranker off, and an OpenAI-compatible fake embedder on a local port.
  *
  * Ports are fixed per test file (node --test runs files in parallel) and all
- * live in 47380–47399:
+ * live in 47380–47419:
  *   server-cli-args 47381-47382 · server-lifecycle 47383-47385 ·
  *   http-auth 47386 · http-index 47387-47388 · remote-proxy 47389 ·
- *   fake embedders 47390-47396 · cluster 47397-47399
+ *   fake embedders 47390-47396 · cluster 47397-47399 ·
+ *   http-calibration 47404-47405 · cluster-status 47406
  */
 
 import { spawn, execFileSync, type ChildProcess } from 'node:child_process';

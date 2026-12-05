@@ -67,6 +67,17 @@ export interface ServerContext {
   indexReady: boolean;
   startedAt: number;
   indexing: IndexingState;
+  /** Cluster worker: every worker's latest memory, from the primary. */
+  workers?: WorkerMemory[];
+}
+
+/** A search worker's process.memoryUsage(), in bytes. */
+export interface WorkerMemory {
+  pid: number;
+  rss: number;
+  heapUsed: number;
+  external: number;
+  arrayBuffers: number;
 }
 
 /** Create a wired MCP Server instance (shared logic for stdio and HTTP sessions) */
@@ -229,6 +240,7 @@ export async function startServer(
         ...ctx.indexing,
         elapsedMs: ctx.indexing.startedAt ? Date.now() - ctx.indexing.startedAt : null,
       },
+      ...(isReadOnlyWorker ? { workers: ctx.workers ?? [] } : {}),
     }),
     collectMetrics: () => collectIndexMetrics(ctx.projectName, resolvedKnowledgeConfig(), ctx.indexing.lastSuccess),
     onIndex: (body) =>
@@ -406,6 +418,11 @@ interface StateMsg {
   indexReady: boolean;
   directoryPath: string | null;
   indexing: IndexingState;
+  workers: WorkerMemory[];
+}
+interface MemoryMsg {
+  type: 'csm:memory';
+  memory: WorkerMemory;
 }
 interface RateRequestMsg {
   type: 'csm:rate';
@@ -480,11 +497,14 @@ function runClusterPrimary(ctx: ServerContext, workerCount: number): void {
   log.info(`Cluster primary ${process.pid}: forking ${workerCount} read-only workers (stateless MCP)`);
   let shuttingDown = false;
 
+  // Each worker's latest memory report, by cluster worker id.
+  const workerMemory = new Map<number, WorkerMemory>();
   const stateMsg = (): StateMsg => ({
     type: 'csm:state',
     indexReady: ctx.indexReady,
     directoryPath: ctx.directoryPath,
     indexing: ctx.indexing,
+    workers: [...workerMemory.values()],
   });
   // Mirror the writer's indexing state to the workers that answer /status,
   // /ready and /admin/api/status (polled — progress updates are frequent).
@@ -499,7 +519,11 @@ function runClusterPrimary(ctx: ServerContext, workerCount: number): void {
   cluster.on('online', (worker) => sendToWorker(worker, stateMsg()));
   cluster.on('listening', (worker) => listeningWorkers.add(worker));
 
-  cluster.on('message', (worker, msg: IndexRequestMsg | RateRequestMsg) => {
+  cluster.on('message', (worker, msg: IndexRequestMsg | RateRequestMsg | MemoryMsg) => {
+    if (msg?.type === 'csm:memory') {
+      workerMemory.set(worker.id, msg.memory);
+      return;
+    }
     if (msg?.type === 'csm:rate') {
       sendToWorker(worker, { type: 'csm:rate-result', id: msg.id, ...localRateHit(msg.key, msg.limit) });
       return;
@@ -524,6 +548,7 @@ function runClusterPrimary(ctx: ServerContext, workerCount: number): void {
   });
 
   cluster.on('exit', (worker, code, signal) => {
+    workerMemory.delete(worker.id);
     if (shuttingDown) return;
     log.warn(`Worker ${worker.process.pid} exited (${signal ?? code}) — respawning`);
     cluster.fork();
@@ -607,13 +632,25 @@ function registerWorkerIpc(ctx: ServerContext): void {
     } else if (msg?.type === 'csm:state') {
       ctx.indexing = msg.indexing;
       ctx.directoryPath = msg.directoryPath;
+      ctx.workers = msg.workers;
       // Readiness never regresses; the worker may have found the index on disk.
       ctx.indexReady = ctx.indexReady || msg.indexReady;
     }
   });
   // Orphaned worker (primary died) — exit; the container supervisor restarts.
   process.on('disconnect', () => process.exit(0));
+  // This worker's memory, for every worker's status (via the primary).
+  const reportMemory = () => {
+    const { rss, heapUsed, external, arrayBuffers } = process.memoryUsage();
+    const msg: MemoryMsg = { type: 'csm:memory', memory: { pid: process.pid, rss, heapUsed, external, arrayBuffers } };
+    if (process.connected) process.send?.(msg);
+  };
+  reportMemory();
+  setInterval(reportMemory, WORKER_MEMORY_REPORT_MS).unref();
 }
+
+/** How often a worker reports its memory to the primary. */
+const WORKER_MEMORY_REPORT_MS = 5_000;
 
 // Cluster primary: index runs go to a child process (set in startServer).
 let indexInChild = false;
