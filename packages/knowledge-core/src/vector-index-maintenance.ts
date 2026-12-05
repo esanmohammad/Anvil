@@ -208,7 +208,10 @@ export async function maintainVectorIndex(
   // index yet (FTS/scalar indexes and fragments need it too). optimize()
   // rewrites every index whether or not anything changed (several GB at 1M
   // rows, kept for the retention window), so a run that wrote, deleted and
-  // trained nothing, and left no row unindexed, skips it.
+  // trained nothing, and left no row unindexed, skips it. A run that wrote
+  // rows can't leave them to a later optimize: phrase search (PhraseQuery)
+  // sees only indexed rows (unindexed-reads.test.ts), and full-text search
+  // scans the unindexed ones, ~7 ms a query per 1k rows (200k-row table).
   const trained = record.trainedAt !== meta?.trainedAt;
   const idle = opts.rowsWritten === 0 && !opts.rowsDeleted && !trained && !(await vectors.hasUnindexedRows());
   if (!idle) await traceMemory('optimize (fold appends into every index, compact, prune)', log, () => vectors.optimizeIndexes());

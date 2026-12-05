@@ -211,7 +211,10 @@ store, hybrid retrieval, project graph, structural hashing, repo profiling.
   disables), on an index-type config change, or once for an index with no
   training record; then `optimize()` — skipped on a run that wrote, deleted
   and trained nothing and left no row unindexed, since it rewrites every
-  index (several GB at 1M rows); it prunes dataset versions older than
+  index (several GB at 1M rows); a run that wrote rows can't defer it, as
+  phrase search sees only indexed rows (LanceDB 0.27.2,
+  `unindexed-reads.test.ts`) and BM25 scans the unindexed ones (~7 ms a
+  query per 1k rows); it prunes dataset versions older than
   `CODE_SEARCH_LANCE_RETENTION_HOURS` (default 1). It calibrates `nprobes`
   afresh after a (re)training, when the method or probe-query set changed
   (`calibrationKey`), or for an index never calibrated; and once rows written since the last
