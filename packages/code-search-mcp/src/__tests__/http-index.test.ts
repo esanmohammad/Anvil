@@ -1,12 +1,15 @@
 /**
  * POST /index on the real server (validation, 409 on overlap, 413 on a huge
  * body, real cross-repo edge count, no silent retarget to another project)
- * and cluster mode (workers mirror the primary's indexing state; the rate
- * limit is global to the server, not per worker).
+ * and cluster mode (workers mirror the primary's indexing state and warm
+ * their search after an index; the index runs in its own process, so killing
+ * it fails only that run; the rate limit is global to the server, not per
+ * worker).
  */
 
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { rmSync } from 'node:fs';
 import { join } from 'node:path';
 import {
@@ -29,6 +32,15 @@ after(async () => {
 
 const post = (base: string, body: string, headers: Record<string, string> = {}) =>
   getJson(`${base}/index`, { method: 'POST', headers: { 'Content-Type': 'application/json', ...headers }, body });
+
+/** Pid of a child of `ppid` whose command line matches `pattern`, or 0. */
+function childPid(ppid: number, pattern: string): number {
+  try {
+    return parseInt(execFileSync('pgrep', ['-P', String(ppid), '-f', pattern], { encoding: 'utf8' }), 10) || 0;
+  } catch {
+    return 0; // pgrep exits 1 when nothing matches
+  }
+}
 
 describe('POST /index', () => {
   it('validates, refuses overlap and other projects, reports real edges', async () => {
@@ -72,7 +84,7 @@ describe('POST /index', () => {
 });
 
 describe('cluster mode', () => {
-  it('workers report the primary\'s indexing state', async () => {
+  it('workers report the primary\'s indexing state and warm their search after it', async () => {
     const env = baseEnv({
       home: join(root, 'home'),
       dataDir: join(root, 'data2'),
@@ -95,6 +107,39 @@ describe('cluster mode', () => {
         return true;
       }, 5_000, 'every worker to report the finished index');
       assert.equal((await getJson(`${base}/admin/api/status`)).body.indexing.status, 'idle');
+      // Each worker rebuilds its search right away, not on the first user query.
+      await waitFor(() => (p.stderr().match(/Search warmed after reindex/g) ?? []).length >= 2, 10_000, `both workers to warm their search\n${p.stderr()}`);
+    } finally {
+      p.child.kill('SIGTERM');
+      await exitWithin(p, 5_000);
+    }
+  });
+
+  it('runs the index in its own process: killing it fails only that run', async () => {
+    const env = baseEnv({
+      home: join(root, 'home'),
+      dataDir: join(root, 'data4'),
+      embedderUrl: slow.url,
+      extra: { CODE_SEARCH_WORKERS: '2' },
+    });
+    const p = spawnProc(BIN.mcp, ['--serve', '--port', '47399'], env);
+    const base = 'http://127.0.0.1:47399';
+    try {
+      await waitFor(async () => (await getJson(`${base}/health`)).status === 200, 20_000, `health\n${p.stderr()}`);
+      const killed = post(base, JSON.stringify({ path: ws }));
+      let indexer = 0;
+      await waitFor(() => (indexer = childPid(p.child.pid!, 'index-child')) > 0, 10_000, `an indexer child process\n${p.stderr()}`);
+      process.kill(indexer, 'SIGKILL'); // what the kernel's out-of-memory killer does
+
+      const res = await killed;
+      assert.equal(res.status, 500, JSON.stringify(res.body));
+      assert.match(res.body.error, /indexer process/i);
+      assert.equal((await getJson(`${base}/health`)).status, 200, 'the server keeps serving');
+      await waitFor(async () => (await getJson(`${base}/status`)).body.indexing.status === 'error', 5_000, 'workers to report the failed run');
+
+      const again = await post(base, JSON.stringify({ path: ws }));
+      assert.equal(again.status, 200, JSON.stringify(again.body));
+      assert.equal(again.body.repos, 2);
     } finally {
       p.child.kill('SIGTERM');
       await exitWithin(p, 5_000);

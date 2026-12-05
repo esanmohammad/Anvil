@@ -3,7 +3,8 @@
  * Supports stdio (default) and HTTP transports with auth.
  *
  * The server process is itself the index writer for the project it serves
- * (startup index, POST /index, scheduled reindex) and searches in-process; it
+ * (startup index, POST /index, scheduled reindex; in cluster mode each run is a
+ * child process the primary forks, see index-child.ts) and searches in-process; it
  * never routes to a running code-search-daemon — only the `code-search` CLI
  * picks a daemon backend. Don't point a daemon and a server at the same
  * project + data dir: both would write the same KB.
@@ -13,6 +14,8 @@ import { Server } from '@modelcontextprotocol/server';
 import { StdioServerTransport } from '@modelcontextprotocol/server/stdio';
 import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { fork, type ChildProcess } from 'node:child_process';
 import cluster from 'node:cluster';
 
 import { registerSearchTools, handleSearchTool } from './tools/search.js';
@@ -24,6 +27,7 @@ import {
   getBlobStore,
   readVectorIndexHealth,
   indexFromPath,
+  getRetriever,
   invalidateRetriever,
   KnowledgeIndexer,
   type KnowledgeConfig,
@@ -36,6 +40,7 @@ import { localRateHit, localRateLimiter, type RateDecision, type RateLimiter } f
 import { ProjectRegistry, projectAccessAllowed, projectQuotaKey } from './projects/registry.js';
 import { metrics } from './observability/metrics.js';
 import { getComponentLogger } from './observability/logger.js';
+import type { IndexChildMessage, IndexChildRun } from './index-child.js';
 
 const log = getComponentLogger('code-search-mcp');
 
@@ -168,12 +173,16 @@ export async function startServer(
 
   // ── Cluster mode (CODE_SEARCH_WORKERS > 1) ──────────────────────
   // The primary never serves HTTP: it forks N read-only workers that share
-  // the listen port (kernel round-robin) and it stays the SOLE WRITER —
-  // workers forward POST /index here over IPC, mirror its indexing state,
-  // and ask it for rate-limit decisions (one window for the whole server).
-  // A successful index fans a retriever-cache invalidate out to every worker.
+  // the listen port (by default the primary accepts each connection and hands
+  // it to a worker) and it stays the SOLE WRITER — workers forward POST /index
+  // here over IPC, mirror its indexing state, and ask it for rate-limit
+  // decisions (one window for the whole server). Each index run is a child
+  // process (index-child.ts), so a busy or killed run never stalls the
+  // primary. A successful index fans a retriever-cache invalidate out to
+  // every worker.
   const workerCount = parseWorkerCount();
   if (workerCount > 1 && cluster.isPrimary) {
+    indexInChild = true;
     runClusterPrimary(ctx, workerCount);
     // A scheduled reindex also refreshes disk — workers must drop caches too.
     armScheduledReindex(ctx, reindexIntervalMs, () => broadcastInvalidate(ctx.projectName));
@@ -387,6 +396,13 @@ interface InvalidateMsg {
   type: 'csm:invalidate';
   project: string;
 }
+interface WarmMsg {
+  type: 'csm:warm';
+  project: string;
+}
+interface WarmedMsg {
+  type: 'csm:warmed';
+}
 interface StateMsg {
   type: 'csm:state';
   indexReady: boolean;
@@ -403,16 +419,45 @@ interface RateResultMsg extends RateDecision {
   type: 'csm:rate-result';
   id: number;
 }
-type PrimaryToWorker = IndexResultMsg | InvalidateMsg | StateMsg | RateResultMsg;
+type PrimaryToWorker = IndexResultMsg | InvalidateMsg | WarmMsg | StateMsg | RateResultMsg;
 
 function sendToWorker(w: import('node:cluster').Worker | undefined, msg: PrimaryToWorker): void {
   try { w?.send(msg); } catch { /* worker died — respawn handles it */ }
 }
 
-/** Primary → all workers: drop cached retrievers after a successful index. */
+/** Primary → all workers: drop cached retrievers after a successful index,
+ *  then have them rebuild their search. */
 function broadcastInvalidate(project: string): void {
   const msg: InvalidateMsg = { type: 'csm:invalidate', project };
   for (const w of Object.values(cluster.workers ?? {})) sendToWorker(w, msg);
+  void warmWorkersInTurn(project);
+}
+
+/** Longest wait for one worker's rebuild before moving on to the next. */
+const WARM_TIMEOUT_MS = 120_000;
+
+/** Primary: each worker rebuilds its search, one at a time, so the first
+ *  query after a reindex doesn't pay for it. One at a time because the first
+ *  rebuild refreshes caches the workers share on disk (the query router's
+ *  repo-profile embeddings, re-embedded when the repo set changed), which the
+ *  next ones then just load instead of all re-embedding at once. */
+async function warmWorkersInTurn(project: string): Promise<void> {
+  for (const w of Object.values(cluster.workers ?? {})) {
+    if (!w || w.isDead()) continue;
+    await new Promise<void>((done) => {
+      const onMessage = (m: WarmedMsg) => { if (m?.type === 'csm:warmed') finish(); };
+      const timer = setTimeout(() => finish(), WARM_TIMEOUT_MS);
+      function finish() {
+        clearTimeout(timer);
+        w!.off('message', onMessage);
+        w!.off('exit', finish);
+        done();
+      }
+      w.on('message', onMessage);
+      w.once('exit', finish);
+      sendToWorker(w, { type: 'csm:warm', project });
+    });
+  }
 }
 
 /** CODE_SEARCH_WORKERS — >1 enables cluster mode (capped at 16). */
@@ -481,6 +526,7 @@ function runClusterPrimary(ctx: ServerContext, workerCount: number): void {
     for (const w of Object.values(cluster.workers ?? {})) {
       try { w?.kill(sig); } catch { /* already gone */ }
     }
+    try { activeIndexChild?.kill(sig); } catch { /* already gone */ }
     process.exit(0);
   };
   process.on('SIGTERM', () => shutdown('SIGTERM'));
@@ -493,6 +539,8 @@ function runClusterPrimary(ctx: ServerContext, workerCount: number): void {
 let ipcSeq = 0;
 const pendingIndexRequests = new Map<number, { resolve: (r: Record<string, unknown>) => void; reject: (e: Error) => void }>();
 const pendingRateRequests = new Map<number, (d: RateDecision) => void>();
+// The latest retriever drop; a warm-up rebuilds only after it finished.
+let invalidation: Promise<void> = Promise.resolve();
 
 /** Worker: forward a POST /index body to the primary and await its result. */
 function forwardIndexToPrimary(body: IndexRequestBody): Promise<Record<string, unknown>> {
@@ -526,7 +574,7 @@ const primaryRateLimiter: RateLimiter = (key, limit) => new Promise((resolveP) =
   process.send(msg);
 });
 
-/** Worker: handle results, invalidate broadcasts and state from the primary. */
+/** Worker: handle results, invalidate broadcasts, warm-ups and state from the primary. */
 function registerWorkerIpc(ctx: ServerContext): void {
   process.on('message', (msg: PrimaryToWorker) => {
     if (msg?.type === 'csm:index-result') {
@@ -540,8 +588,15 @@ function registerWorkerIpc(ctx: ServerContext): void {
       pendingRateRequests.delete(msg.id);
       pending?.({ ok: msg.ok, retryAfterSec: msg.retryAfterSec });
     } else if (msg?.type === 'csm:invalidate') {
-      void invalidateRetriever(msg.project).catch(() => { /* next query rebuilds */ });
+      invalidation = invalidateRetriever(msg.project).catch(() => { /* next query rebuilds */ });
       if (msg.project === ctx.projectName) ctx.indexReady = true;
+    } else if (msg?.type === 'csm:warm') {
+      const warmed: WarmedMsg = { type: 'csm:warmed' };
+      void invalidation
+        .then(() => getRetriever(msg.project, resolvedKnowledgeConfig()))
+        .then(() => log.info('Search warmed after reindex'))
+        .catch((err) => log.warn(`Search warm-up failed (the next query rebuilds): ${err instanceof Error ? err.message : String(err)}`))
+        .finally(() => { if (process.connected) process.send?.(warmed); });
     } else if (msg?.type === 'csm:state') {
       ctx.indexing = msg.indexing;
       ctx.directoryPath = msg.directoryPath;
@@ -551,6 +606,47 @@ function registerWorkerIpc(ctx: ServerContext): void {
   });
   // Orphaned worker (primary died) — exit; the container supervisor restarts.
   process.on('disconnect', () => process.exit(0));
+}
+
+// Cluster primary: index runs go to a child process (set in startServer).
+let indexInChild = false;
+let activeIndexChild: ChildProcess | null = null;
+
+/** Cluster primary: one index run in a child process (index-child.ts), so its
+ *  CPU and memory stay off the primary; progress comes back over IPC. A child
+ *  that dies mid-run (say, killed for memory) fails only this run. */
+function indexInChildProcess(
+  project: string,
+  dirPath: string,
+  opts: NonNullable<Parameters<typeof indexFromPath>[2]>,
+): ReturnType<typeof indexFromPath> {
+  return new Promise((resolveRun, rejectRun) => {
+    const child = fork(fileURLToPath(new URL('./index-child.js', import.meta.url)), [], { serialization: 'advanced' });
+    activeIndexChild = child;
+    let settled = false;
+    const settle = (finish: () => void) => {
+      if (settled) return;
+      settled = true;
+      activeIndexChild = null;
+      finish();
+    };
+    const run: IndexChildRun = { type: 'run', project, dirPath, force: opts.force, config: opts.config };
+    child.on('message', (msg: IndexChildMessage) => {
+      if (msg.type === 'ready') child.send(run);
+      else if (msg.type === 'progress') opts.onProgress?.(msg.message);
+      else if (msg.type === 'detail') opts.onDetailedProgress?.(msg.progress);
+      else if (msg.type === 'done') settle(() => resolveRun(msg.stats));
+      else if (msg.type === 'error') {
+        const err = new Error(msg.error);
+        if (msg.stack) err.stack = msg.stack; // where it failed, in the child
+        settle(() => rejectRun(err));
+      }
+    });
+    child.on('error', (err) => settle(() => rejectRun(err)));
+    // 'close' comes after the IPC channel drained, so a sent 'done' is never lost.
+    child.on('close', (code, signal) => settle(() => rejectRun(new Error(
+      `Indexer process died (${signal ?? `exit code ${code}`}) before finishing; the previous index is still served`))));
+  });
 }
 
 const MAX_HISTORY = 50;
@@ -583,7 +679,7 @@ async function trackedIndex(
   try {
     // Explicit KnowledgeConfig from the unified resolver, so CODE_SEARCH_* env
     // vars / config file / CLI flags reach the indexer.
-    const stats = await indexFromPath(project, dirPath, {
+    const stats = await (indexInChild ? indexInChildProcess : indexFromPath)(project, dirPath, {
       force: opts?.force,
       config: resolvedKnowledgeConfig(),
       onProgress: (m) => {
