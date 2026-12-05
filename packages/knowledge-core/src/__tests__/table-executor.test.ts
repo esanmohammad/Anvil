@@ -152,10 +152,12 @@ const WORDS = ['fetch', 'user', 'order', 'invoice', 'retry', 'parse', 'render', 
 const cap = (w: string) => w[0].toUpperCase() + w.slice(1);
 const pick = (i: number, k: number) => WORDS[(i * (k + 3) + k * 5) % WORDS.length];
 
-/** Row `i`. Its name and both FTS columns have a length no other row has,
- *  so no two rows tie on a score or on the substring tier's (rank, length):
- *  LanceDB orders ties differently from one run to the next, which would
- *  make even two local runs differ. */
+/** Row `i`. Its name has a length no other row has, and both FTS columns a
+ *  token count no other row has (the padding outgrows every other difference
+ *  between rows: `padX` words on the original column, `Zz` identifier parts
+ *  on the split one), so no two rows tie on a score or on the substring
+ *  tier's (rank, length): LanceDB orders ties differently from one run to
+ *  the next, which would make even two local runs differ. */
 function row(id: string, i: number, extra = ''): CodeChunk & { embedding: number[] } {
   const repo = `r${i % 3}`;
   const kind = i % 5;
@@ -164,7 +166,7 @@ function row(id: string, i: number, extra = ''): CodeChunk & { embedding: number
     : kind === 1 ? `${['id', 'ok', 'db'][i % 3]}${tail}`
     : `${pick(i, 0)}${cap(pick(i, 1))}${cap(pick(i, 2))}${i % 4 === 0 ? 'Response' : ''}${tail}`;
   const parentEntity = kind === 3 ? `${cap(pick(i, 2))}Service` : undefined;
-  const text = `export function ${entityName}() { /* ${pick(i, 1)} ${pick(i, 2)} failed to render template here ${extra} ${'padX '.repeat(i)}*/ return ${pick(i, 0)}${cap(pick(i, 3))}(); }`;
+  const text = `export function ${entityName}() { /* ${pick(i, 1)} ${pick(i, 2)} failed to render template here ${extra} ${'padX '.repeat(10 * i)}${'Zz'.repeat(10 * (i + 1))} */ return ${pick(i, 0)}${cap(pick(i, 3))}(); }`;
   return {
     id, filePath: `src/${pick(i, 0)}/f${i % 7}.ts`, repoName: repo, project: 'p', startLine: i, endLine: i + 3,
     content: text, contextPrefix: `// ${repo}`, contextualizedContent: text, language: 'typescript',
