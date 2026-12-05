@@ -240,11 +240,14 @@ claude mcp add --transport http code-search http://search.example.internal:3100/
 the same port. The primary process owns all indexing and runs each index in
 a child process, so a heavy run never slows the primary down, and a run that
 dies (killed for memory, say) fails alone: the workers keep serving and the
-next run retries. Workers only serve, and rebuild their search right after each
-index, one worker at a time. Status, readiness and rate limits are consistent
-across workers. Each process (the running index and every worker) has its own
-LanceDB cache, up to about 7 GB by default; `CODE_SEARCH_STORAGE_CACHE_MAX_BYTES`
-caps it per process.
+next run retries. That child is the kernel's first pick when memory runs out
+(`oom_score_adj` 1000), so it dies before a worker or the primary. Workers only
+serve; right after each index, one worker at a time, each builds a search for
+the new index and swaps it in, answering with the old one until then. Status,
+readiness and rate limits are consistent across workers. Each process (the
+running index and every worker) has its own LanceDB cache, up to about 7 GB by
+default; `CODE_SEARCH_STORAGE_CACHE_MAX_BYTES` caps it per process (a worker's
+old and new search share it).
 
 **Per-project access and quotas:** create
 `<dataDir>/projects/acme/project.yaml`:

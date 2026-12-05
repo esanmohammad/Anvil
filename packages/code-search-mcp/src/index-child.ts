@@ -10,6 +10,7 @@
  * `progress` / `detail` messages, then one `done` or `error`, and exits.
  */
 
+import { writeFileSync } from 'node:fs';
 import { indexFromPath, type KnowledgeConfig } from '@esankhan3/anvil-knowledge-core';
 
 type IndexOpts = NonNullable<Parameters<typeof indexFromPath>[2]>;
@@ -32,6 +33,11 @@ export type IndexChildMessage =
   | { type: 'error'; error: string; stack?: string };
 
 const send = (msg: IndexChildMessage, then?: () => void) => process.send!(msg, then);
+
+// First in line for the out-of-memory killer: when memory runs out, the
+// kernel kills this run, never a search worker or the primary. Raising its
+// own score needs no privilege; /proc exists on Linux only.
+try { writeFileSync('/proc/self/oom_score_adj', '1000'); } catch { /* not Linux */ }
 
 process.once('message', (run: IndexChildRun) => {
   indexFromPath(run.project, run.dirPath, {

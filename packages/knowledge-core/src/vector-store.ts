@@ -95,6 +95,25 @@ const FTS_INDEXES = [
   },
 ];
 
+/** One LanceDB Session per cache budget in this process, shared by every
+ *  store: the budget then bounds the process however many stores are open (a
+ *  worker holds two while it swaps in a search for a new index), and a new
+ *  store starts with what the older one cached. */
+type LanceSession = import('@lancedb/lancedb').Session;
+const sharedSessions = new Map<string, LanceSession>();
+function sharedSession(
+  lancedb: typeof import('@lancedb/lancedb'),
+  budget: { indexCacheBytes: number; metadataCacheBytes: number },
+): LanceSession {
+  const key = `${budget.indexCacheBytes}:${budget.metadataCacheBytes}`;
+  let session = sharedSessions.get(key);
+  if (!session) {
+    session = new lancedb.Session(BigInt(budget.indexCacheBytes), BigInt(budget.metadataCacheBytes));
+    sharedSessions.set(key, session);
+  }
+  return session;
+}
+
 export class VectorStore implements VectorStorePort {
   private db: any; // lancedb.Connection
   private table: any; // lancedb.Table
@@ -163,17 +182,13 @@ export class VectorStore implements VectorStorePort {
         '@lancedb/lancedb is not installed. Install it with: npm install @lancedb/lancedb',
       );
     }
-    // Bounded in-RAM Session — index + metadata caches sized from storage.cache.
-    // Built only when a budget was resolved; otherwise connect() with no session
-    // uses LanceDB defaults (≈6 GiB / 1 GiB). The `Session` export guards a
-    // binding too old to have it (native optional dep).
+    // Bounded in-RAM Session — index + metadata caches sized from storage.cache,
+    // shared across the process's stores. Used only when a budget was resolved;
+    // otherwise connect() with no session uses LanceDB defaults (≈6 GiB / 1 GiB).
+    // The `Session` export guards a binding too old to have it (native
+    // optional dep).
     this.session =
-      this.cacheBudget && lancedb.Session
-        ? new lancedb.Session(
-            BigInt(this.cacheBudget.indexCacheBytes),
-            BigInt(this.cacheBudget.metadataCacheBytes),
-          )
-        : undefined;
+      this.cacheBudget && lancedb.Session ? sharedSession(lancedb, this.cacheBudget) : undefined;
     this.db = await lancedb.connect(this.connectOptions());
     try {
       this.table = await this.db.openTable('chunks');

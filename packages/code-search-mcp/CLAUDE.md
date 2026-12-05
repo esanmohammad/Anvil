@@ -126,9 +126,9 @@ The two dynamic URIs are advertised by `registerResourceTemplates()` on
   primary + N workers sharing the port. The primary never serves HTTP;
   it is the sole writer (startup index, scheduled reindex, `POST /index`
   forwarded by workers over IPC), running each index in a child process
-  (`src/index-child.ts`). After each index it broadcasts a retriever
-  invalidate, then has the listening workers rebuild their search one at
-  a time (`csm:warm` → `csm:warmed`). Workers mirror its indexing state (`csm:state`, so
+  (`src/index-child.ts`). After each index it has the listening workers
+  swap in a search for the new index one at a time (`csm:warm` →
+  `csm:warmed`); each serves its old one until the new one is ready. Workers mirror its indexing state (`csm:state`, so
   `/status` / `/ready` / `/admin/api/status` agree on every worker) and
   ask it for rate-limit / quota decisions (`csm:rate`, one window per
   server). See `ARCHITECTURE.md` §3.2.1.

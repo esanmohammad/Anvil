@@ -232,7 +232,11 @@ store, hybrid retrieval, project graph, structural hashing, repo profiling.
   from the resolved embedder (silent space mismatch returns garbage). A
   cached retriever re-checks `index_generation` every
   `CODE_SEARCH_RETRIEVER_TTL_MS` (default 30 s; 0 disables the check —
-  `retrieverFreshnessMs()`); `invalidateRetriever(project)` drops it now.
+  `retrieverFreshnessMs()`). When it changed, a new retriever builds in the
+  background and replaces the cached one once ready; searches keep the old
+  one until then (it closes 30 s after the swap). `refreshRetriever(project)`
+  does that now and resolves after the swap; `invalidateRetriever(project)`
+  drops it now, so the next search waits for a rebuild.
 
 ### Config (P0–P2)
 - **`KnowledgeConfig`** — typed config struct. `embedding` is a

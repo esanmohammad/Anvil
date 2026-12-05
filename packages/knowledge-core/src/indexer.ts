@@ -10,6 +10,7 @@ import { calibratedNprobes, calibrationKey, maintainVectorIndex, readVectorIndex
 import { contentHash, splitIdentifiers } from './vector-store.js';
 import { cosineSimilarity } from './query-router.js';
 import { FsBlobStore } from './storage/fs-blob-store.js';
+import { traceMemory } from './memory-trace.js';
 import { ProjectGraphBuilder } from '@esankhan3/anvil-knowledge-core';
 import { correlateCrossRepoEdges, CROSS_REPO_SIGNALS_VERSION } from './cross-repo-detector.js';
 import { getWorkingTreeStateAsync, sameWorkingTreeState } from './git-diff.js';
@@ -997,13 +998,13 @@ export class KnowledgeIndexer {
       try { await flush(); } catch (err) { aborted = err; }
     }
     if (aborted) throw aborted; // no zombies left running; fail the run cleanly
-    await sweep();
+    await traceMemory('delete stale rows', log, sweep);
 
     // Build the full-text + scalar indexes if missing, after all batches are
     // inserted; existing ones are kept and optimize() below folds the appends in.
     report({ phase: 'storing', message: 'Building search indexes...', percent: 92, etaSeconds: -1 });
     if (newChunkCount > 0) {
-      await vectorStore.ensureFtsIndex();
+      await traceMemory('full-text index', log, () => vectorStore.ensureFtsIndex());
     }
     // Scalar indexes (repoName/project/filePath/entityName/id) turn graph-expansion
     // + filtered search from full-table scans into indexed lookups; the vector
@@ -1013,7 +1014,7 @@ export class KnowledgeIndexer {
     // table is big enough, retrains it in place once the rows written since its
     // last training reach the retrain ratio, and optimizes (folds this run's
     // appends into every index, compacts, prunes).
-    await vectorStore.ensureScalarIndexes();
+    await traceMemory('scalar indexes', log, () => vectorStore.ensureScalarIndexes());
     const vectorIndex = await maintainVectorIndex(vectorStore, storage.blobs, { rowsWritten: stored, rowsDeleted, probes, ...calibration });
     log(`Stored ${newChunkCount} new chunks in LanceDB (${reused} reused by content, ${deletedFiles.length} files re-planned)`);
     // The stale-file list is applied — clear it, or a later no-change cycle
@@ -1370,8 +1371,13 @@ interface RetrieverCacheEntry {
   retriever: Promise<HybridRetriever>;
   fingerprint: string; // on-disk index fingerprint at build time
   checkedAt: number;   // last freshness check (ms epoch)
+  replacing?: Promise<void>; // a retriever for a newer index, building
 }
 const retrieverCache = new Map<string, RetrieverCacheEntry>();
+
+/** How long a replaced retriever stays open, so searches already holding it
+ *  can finish before its SQLite handle closes. */
+const RETIRED_RETRIEVER_CLOSE_MS = 30_000;
 
 /**
  * How often a cached retriever re-checks whether the on-disk index changed.
@@ -1527,15 +1533,12 @@ export async function getRetriever(
     }
     // TTL elapsed: one cheap generation read; rebuild ONLY if the index
     // actually advanced (the sole writer reindexed). Steady state = one small
-    // read every TTL.
-    if (await indexFingerprint(basePath, freshnessBlobs) === entry.fingerprint) {
-      entry.checkedAt = now;
-      return entry.retriever;
-    }
-    retrieverCache.delete(key);
-    entry.retriever.then((r) => r.close()).catch(() => { /* ignore */ });
-    // The graph tools' shared store is part of the same index generation.
-    await invalidateGraphStores(project);
+    // read every TTL. The rebuild runs in the background: this search, and
+    // every one until the new retriever is ready, uses the current one.
+    const changed = await indexFingerprint(basePath, freshnessBlobs) !== entry.fingerprint;
+    entry.checkedAt = now;
+    if (changed) void replaceRetriever(key, project, config);
+    return entry.retriever;
   }
   const fingerprint = await indexFingerprint(basePath, freshnessBlobs);
   const building = buildRetriever(project, config);
@@ -1543,6 +1546,53 @@ export async function getRetriever(
   // Evict a failed build so a transient error doesn't poison the cache forever.
   building.catch(() => { const e = retrieverCache.get(key); if (e && e.retriever === building) retrieverCache.delete(key); });
   return building;
+}
+
+/**
+ * Build a retriever for the index as it is now and swap it in for the cached
+ * one, which keeps serving until then; resolves once the new one serves (or
+ * its build failed, leaving the old one). Nothing cached: builds one. A
+ * cluster worker's warm-up after an index run, so no search waits on it.
+ */
+export async function refreshRetriever(project: string, configOverride?: KnowledgeConfig): Promise<void> {
+  const config = configOverride ?? loadKnowledgeConfig(project);
+  const key = retrieverCacheKey(project, config);
+  // A replacement already building may predate this index: let it finish,
+  // then build another.
+  await retrieverCache.get(key)?.replacing;
+  if (!retrieverCache.has(key)) {
+    await getRetriever(project, config);
+    return;
+  }
+  await replaceRetriever(key, project, config);
+}
+
+/** One background rebuild per cached retriever: build, then swap it in, close
+ *  the old one once searches holding it are done, and drop the graph tools'
+ *  shared store (same index generation). A failed build keeps the old one;
+ *  the next freshness check retries. */
+function replaceRetriever(key: string, project: string, config: KnowledgeConfig): Promise<void> {
+  const entry = retrieverCache.get(key);
+  if (!entry) return Promise.resolve();
+  entry.replacing ??= (async () => {
+    // Read before building, so a cycle that lands during the build is caught
+    // by the next check.
+    const fingerprint = await indexFingerprint(getKnowledgeBasePath(project), resolveStorage(project, config).blobs);
+    const building = buildRetriever(project, config);
+    const built = await building.catch(() => null);
+    if (!built) {
+      entry.replacing = undefined;
+      return;
+    }
+    if (retrieverCache.get(key) !== entry) { // invalidated meanwhile
+      built.close();
+      return;
+    }
+    retrieverCache.set(key, { retriever: building, fingerprint, checkedAt: Date.now() });
+    await invalidateGraphStores(project);
+    setTimeout(() => { entry.retriever.then((r) => r.close()).catch(() => { /* ignore */ }); }, RETIRED_RETRIEVER_CLOSE_MS).unref();
+  })();
+  return entry.replacing;
 }
 
 /**

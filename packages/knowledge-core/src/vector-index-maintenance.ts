@@ -20,6 +20,7 @@ import type { BlobStorePort, VectorIndexState, VectorIndexType, VectorStorePort 
 import { calibrateNprobes } from './vector-recall.js';
 import type { RecallProbe } from './vector-recall.js';
 import { pinnedNprobes } from './vector-store.js';
+import { traceMemory } from './memory-trace.js';
 
 export const VECTOR_INDEX_KEY = 'vector_index.json';
 
@@ -187,7 +188,7 @@ export async function maintainVectorIndex(
       record.retrainStartedAt = new Date().toISOString();
       await save(record);
     }
-    const result = await vectors.ensureVectorIndex({ minRows: opts.minRows, retrain: plan.action === 'retrain' });
+    const result = await traceMemory(`vector index ${plan.action === 'retrain' ? 'retrain' : 'build'}`, log, () => vectors.ensureVectorIndex({ minRows: opts.minRows, retrain: plan.action === 'retrain' }));
     if (result.status === 'built' || result.status === 'retrained') {
       Object.assign(record, {
         indexType: result.indexType,
@@ -212,7 +213,7 @@ export async function maintainVectorIndex(
   // trained nothing, and left no row unindexed, skips it.
   const trained = record.trainedAt !== meta?.trainedAt;
   const idle = opts.rowsWritten === 0 && !opts.rowsDeleted && !trained && !(await vectors.hasUnindexedRows());
-  if (!idle) await vectors.optimizeIndexes();
+  if (!idle) await traceMemory('optimize (fold appends into every index, compact, prune)', log, () => vectors.optimizeIndexes());
 
   const after = await readState();
   if (!after) {
@@ -261,14 +262,14 @@ export async function maintainVectorIndex(
         const started = Date.now();
         const maxNprobes = record.numPartitions ?? Math.max(1, Math.round(Math.sqrt(after.rowCount)));
         const pinned = pinnedNprobes();
-        const c = await calibrateNprobes(probeStore as RecallProbe, queries, {
+        const c = await traceMemory('nprobes calibration', log, () => calibrateNprobes(probeStore as RecallProbe, queries, {
           k: 10,
           target: TARGET_RECALL,
           knee: KNEE,
           maxNprobes,
           minNprobes: floored ? Math.min(record.nprobes!, maxNprobes) : 1,
           alsoMeasure: pinned ? [pinned] : [],
-        });
+        }));
         Object.assign(record, {
           nprobes: c.nprobes,
           calibratedRecall: c.recall,
