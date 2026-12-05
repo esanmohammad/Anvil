@@ -163,12 +163,21 @@ into a `node:cluster` primary that forks N workers sharing the listen port.
   primary (`csm:rate`), so a limit applies to the whole server, not per
   worker (fallback to the worker's own window if the primary doesn't answer
   in 2 s).
-- **The primary** never serves HTTP. It forks the workers, then runs the
-  startup `autoIndex`, the reindex schedule and forwarded index requests as
-  the sole writer, and broadcasts `csm:invalidate` after each successful
-  index so workers drop their cached retrievers. It respawns workers that
-  die and forwards SIGINT/SIGTERM to them; a worker whose primary is gone
-  exits.
+- **The primary** never serves HTTP. It forks the workers and is the sole
+  writer: the startup `autoIndex`, the reindex schedule and forwarded index
+  requests each run in a child process (`src/index-child.ts`: it says
+  `ready`, gets one `run`, sends `progress` / `detail`, ends with `done` or
+  `error`). The run's CPU and memory stay off the primary, so it keeps
+  handing connections to the workers, and a run that dies (killed for
+  memory, say) fails alone: the server keeps serving and the next run
+  retries. After each successful index it broadcasts `csm:invalidate` so
+  workers drop their cached retrievers, then sends `csm:warm` to each
+  listening worker in turn (it waits for the matching `csm:warmed`, at most
+  2 min) so they rebuild before the first query. One at a time because the
+  first rebuild refreshes the shared query-router cache that the others
+  then load. It respawns workers that die and forwards SIGINT/SIGTERM to
+  them and to a running index child; a worker or index child whose primary
+  is gone exits.
 
 ### 3.3 `createMcpServerInstance(ctx)` — per-request MCP wiring
 

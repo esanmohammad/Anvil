@@ -9,7 +9,7 @@
 
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { rmSync } from 'node:fs';
 import { join } from 'node:path';
 import {
@@ -32,6 +32,9 @@ after(async () => {
 
 const post = (base: string, body: string, headers: Record<string, string> = {}) =>
   getJson(`${base}/index`, { method: 'POST', headers: { 'Content-Type': 'application/json', ...headers }, body });
+
+/** The kill test finds the indexer with pgrep, missing on Windows and in minimal images. */
+const hasPgrep = process.platform !== 'win32' && !spawnSync('pgrep', ['-x', 'no-such-process'], { stdio: 'ignore' }).error;
 
 /** Pid of a child of `ppid` whose command line matches `pattern`, or 0. */
 function childPid(ppid: number, pattern: string): number {
@@ -95,6 +98,8 @@ describe('cluster mode', () => {
     const base = 'http://127.0.0.1:47397';
     try {
       await waitFor(async () => (await getJson(`${base}/health`)).status === 200, 20_000, `health\n${p.stderr()}`);
+      // Warm-ups go to listening workers only, so let both come up first.
+      await waitFor(() => (p.stderr().match(/Server running for/g) ?? []).length >= 2, 20_000, 'two workers');
       const indexed = post(base, JSON.stringify({ path: ws }));
       await waitFor(async () => (await getJson(`${base}/status`)).body.indexing.status === 'indexing', 10_000, `worker sees indexing\n${p.stderr()}`);
       const done = await indexed;
@@ -115,7 +120,7 @@ describe('cluster mode', () => {
     }
   });
 
-  it('runs the index in its own process: killing it fails only that run', async () => {
+  it('runs the index in its own process: killing it fails only that run', { skip: !hasPgrep && 'needs pgrep' }, async () => {
     const env = baseEnv({
       home: join(root, 'home'),
       dataDir: join(root, 'data4'),

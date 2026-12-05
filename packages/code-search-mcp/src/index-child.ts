@@ -3,7 +3,7 @@
  * run (startup index, POST /index, scheduled reindex), so the run's CPU and
  * memory never land on the primary: the primary keeps handing connections to
  * its workers, and if the run is killed (say, out of memory) only this process
- * dies while the workers keep serving the last good index.
+ * dies; the workers keep serving and the next run retries.
  *
  * IPC (advanced serialization): this process says `ready` once it listens;
  * the parent then sends one `run` message; this process answers with

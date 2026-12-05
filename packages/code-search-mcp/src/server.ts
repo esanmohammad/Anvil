@@ -350,10 +350,6 @@ async function runAdminIndex(
     throw new HttpError(400, `Path does not exist: ${dirPath}`);
   }
 
-  if (ctx.indexing.status === 'indexing') {
-    throw new HttpError(409, `Indexing already in progress (phase: ${ctx.indexing.phase}). Wait for it to complete or check GET /status.`);
-  }
-
   const stats = await trackedIndex(ctx, project, dirPath, {
     force: body.force,
     label: 'admin-index',
@@ -398,10 +394,12 @@ interface InvalidateMsg {
 }
 interface WarmMsg {
   type: 'csm:warm';
+  id: number;
   project: string;
 }
 interface WarmedMsg {
   type: 'csm:warmed';
+  id: number;
 }
 interface StateMsg {
   type: 'csm:state';
@@ -430,8 +428,14 @@ function sendToWorker(w: import('node:cluster').Worker | undefined, msg: Primary
 function broadcastInvalidate(project: string): void {
   const msg: InvalidateMsg = { type: 'csm:invalidate', project };
   for (const w of Object.values(cluster.workers ?? {})) sendToWorker(w, msg);
-  void warmWorkersInTurn(project);
+  // One warm-up at a time: a new one starts when the last one has ended.
+  warmQueue = warmQueue.then(() => warmWorkersInTurn(project));
 }
+
+let warmQueue: Promise<void> = Promise.resolve();
+let warmSeq = 0;
+// Workers whose IPC handler is registered (they listen only after that).
+const listeningWorkers = new WeakSet<import('node:cluster').Worker>();
 
 /** Longest wait for one worker's rebuild before moving on to the next. */
 const WARM_TIMEOUT_MS = 120_000;
@@ -443,9 +447,12 @@ const WARM_TIMEOUT_MS = 120_000;
  *  next ones then just load instead of all re-embedding at once. */
 async function warmWorkersInTurn(project: string): Promise<void> {
   for (const w of Object.values(cluster.workers ?? {})) {
-    if (!w || w.isDead()) continue;
+    // A worker still starting up would drop the message (its handler isn't
+    // registered yet); it builds its search on its first query instead.
+    if (!w || w.isDead() || !listeningWorkers.has(w)) continue;
+    const id = ++warmSeq;
     await new Promise<void>((done) => {
-      const onMessage = (m: WarmedMsg) => { if (m?.type === 'csm:warmed') finish(); };
+      const onMessage = (m: WarmedMsg) => { if (m?.type === 'csm:warmed' && m.id === id) finish(); };
       const timer = setTimeout(() => finish(), WARM_TIMEOUT_MS);
       function finish() {
         clearTimeout(timer);
@@ -455,7 +462,7 @@ async function warmWorkersInTurn(project: string): Promise<void> {
       }
       w.on('message', onMessage);
       w.once('exit', finish);
-      sendToWorker(w, { type: 'csm:warm', project });
+      sendToWorker(w, { type: 'csm:warm', id, project });
     });
   }
 }
@@ -490,6 +497,7 @@ function runClusterPrimary(ctx: ServerContext, workerCount: number): void {
     for (const w of Object.values(cluster.workers ?? {})) sendToWorker(w, msg);
   }, 250).unref();
   cluster.on('online', (worker) => sendToWorker(worker, stateMsg()));
+  cluster.on('listening', (worker) => listeningWorkers.add(worker));
 
   cluster.on('message', (worker, msg: IndexRequestMsg | RateRequestMsg) => {
     if (msg?.type === 'csm:rate') {
@@ -591,7 +599,7 @@ function registerWorkerIpc(ctx: ServerContext): void {
       invalidation = invalidateRetriever(msg.project).catch(() => { /* next query rebuilds */ });
       if (msg.project === ctx.projectName) ctx.indexReady = true;
     } else if (msg?.type === 'csm:warm') {
-      const warmed: WarmedMsg = { type: 'csm:warmed' };
+      const warmed: WarmedMsg = { type: 'csm:warmed', id: msg.id };
       void invalidation
         .then(() => getRetriever(msg.project, resolvedKnowledgeConfig()))
         .then(() => log.info('Search warmed after reindex'))
@@ -621,7 +629,12 @@ function indexInChildProcess(
   opts: NonNullable<Parameters<typeof indexFromPath>[2]>,
 ): ReturnType<typeof indexFromPath> {
   return new Promise((resolveRun, rejectRun) => {
-    const child = fork(fileURLToPath(new URL('./index-child.js', import.meta.url)), [], { serialization: 'advanced' });
+    const child = fork(fileURLToPath(new URL('./index-child.js', import.meta.url)), [], {
+      serialization: 'advanced',
+      // A debugger flag would make the child claim the primary's inspector
+      // port, or (--inspect-brk) wait for a debugger forever.
+      execArgv: process.execArgv.filter((a) => !a.startsWith('--inspect')),
+    });
     activeIndexChild = child;
     let settled = false;
     const settle = (finish: () => void) => {
@@ -645,7 +658,7 @@ function indexInChildProcess(
     child.on('error', (err) => settle(() => rejectRun(err)));
     // 'close' comes after the IPC channel drained, so a sent 'done' is never lost.
     child.on('close', (code, signal) => settle(() => rejectRun(new Error(
-      `Indexer process died (${signal ?? `exit code ${code}`}) before finishing; the previous index is still served`))));
+      `Indexer process died (${signal ?? `exit code ${code}`}) before finishing; the server keeps serving and the next run retries`))));
   });
 }
 
@@ -667,6 +680,13 @@ async function trackedIndex(
 ): Promise<{ totalChunks: number; repos: Array<{ name: string }>; crossRepoEdges: number; indexDurationMs: number }> {
   const label = opts?.label ?? 'index';
   const progressLog = getComponentLogger(label);
+
+  // The one gate for every run (startup, schedule, POST /index): the check and
+  // the status change below have no await between them, so two runs can never
+  // both get through, e.g. a POST /index during the startup index's probes.
+  if (ctx.indexing.status === 'indexing') {
+    throw new HttpError(409, `Indexing already in progress (phase: ${ctx.indexing.phase}). Wait for it to complete or check GET /status.`);
+  }
 
   ctx.indexing.status = 'indexing';
   ctx.indexing.phase = 'starting';
