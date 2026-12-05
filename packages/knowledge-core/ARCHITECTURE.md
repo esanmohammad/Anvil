@@ -424,8 +424,8 @@ The probe queries are the real search queries in `calibration_queries.json`
 `<dataDir>/kb/<project>/calibration_queries.json`), when present, else ~100
 query-like texts the embed run samples (entity names, the names split into
 words, comment lines). `calibrateNprobes` measures their mean recall@10 against
-an exact scan (`bypassVectorIndex`; the scans run 4 at a time so they share
-reads) up a ladder of probe counts — 1, then ×√2 a step — and stops at the
+an exact scan (`bypassVectorIndex`, one at a time so live searches keep the
+disk) up a ladder of probe counts — 1, then ×√2 a step — and stops at the
 knee: the fewest probes with recall ≥ 0.90 where doubling the probes adds less
 than 2 points; else at the fewest reaching 0.95 (bisected within the last
 step), which caps the count; else at every partition. Recall never falls as

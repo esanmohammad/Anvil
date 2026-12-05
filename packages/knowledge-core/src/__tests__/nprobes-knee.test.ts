@@ -104,10 +104,10 @@ describe('calibrateNprobes: knee of the recall curve', () => {
     assert.ok(c.curve.every((p) => p.ms >= 0));
   });
 
-  it('runs each query\'s exact scan once, four at a time', async () => {
+  it('runs each query\'s exact scan once, one at a time', async () => {
     const { store, calls } = curveStore(DTSL_CURVE);
     await calibrateNprobes(store, queries, { ...base, knee: KNEE });
     assert.equal(calls.exact, queries.length);
-    assert.equal(calls.maxInFlight, 4);
+    assert.equal(calls.maxInFlight, 1, 'parallel full scans starve live searches of disk and CPU');
   });
 });

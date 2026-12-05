@@ -48,11 +48,6 @@ export async function measureRecallAtK(
   return { k, queries: n, meanRecall: n > 0 ? sum / n : 1, minRecall: n > 0 ? min : 1 };
 }
 
-/** Exact-baseline scans in flight at once. Each one reads the whole vector
- *  column, and scans that run together share those reads (the page cache)
- *  where one-by-one scans each pay for their own. The recall rounds stay one
- *  query at a time: they are CPU work, and the server shares the machine. */
-const EXACT_SCAN_CONCURRENCY = 4;
 /** Recall is a mean of per-query fractions, so a recall exactly at a
  *  threshold can come out a rounding error below it. */
 const EPS = 1e-9;
@@ -101,7 +96,11 @@ export async function calibrateNprobes(
 ): Promise<NprobesCalibration> {
   const max = Math.max(1, opts.maxNprobes);
   const floor = Math.max(1, Math.min(opts.minNprobes ?? 1, max));
-  const exact = await mapConcurrent(queries, EXACT_SCAN_CONCURRENCY, (q) => store.vectorSearchExactIds(q, opts.k));
+  // One exact scan at a time: each reads the whole vector column, and on
+  // dtsl-org 4 at once (with LanceDB's I/O threads each) drove load to 31 and
+  // live searches past 60 s. The server shares the machine.
+  const exact: string[][] = [];
+  for (const q of queries) exact.push(await store.vectorSearchExactIds(q, opts.k));
   const measured = new Map<number, { recall: number; ms: number }>();
   const recallAt = async (nprobes: number): Promise<number> => {
     const known = measured.get(nprobes);
@@ -160,18 +159,4 @@ export async function calibrateNprobes(
   for (const p of opts.alsoMeasure ?? []) if (p >= 1 && p <= max) await recallAt(p);
   const curve = [...measured].sort(([a], [b]) => a - b).map(([nprobes, m]) => ({ nprobes, ...m }));
   return { nprobes: pick.nprobes, recall, reason: pick.reason, curve };
-}
-
-/** `fn` over `items`, at most `limit` at a time; results in input order. */
-async function mapConcurrent<T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
-  const out = new Array<R>(items.length);
-  let next = 0;
-  const lane = async (): Promise<void> => {
-    while (next < items.length) {
-      const i = next++;
-      out[i] = await fn(items[i]);
-    }
-  };
-  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, lane));
-  return out;
 }
