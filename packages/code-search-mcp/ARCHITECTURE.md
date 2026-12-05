@@ -170,9 +170,9 @@ into a `node:cluster` primary that forks N workers sharing the listen port.
   `error`). The run's CPU and memory stay off the primary, so it keeps
   handing connections to the workers, and a run that dies (killed for
   memory, say) fails alone: the server keeps serving and the next run
-  retries. Runs pass `freshCalibration` until one completes after the
-  server starts, so each start recalibrates the vector index's `nprobes`
-  (knowledge-core `maintainVectorIndex`). After each successful index it broadcasts `csm:invalidate` (the
+  retries. A server start does not recalibrate the vector index's
+  `nprobes` by itself; only a change does (knowledge-core
+  `maintainVectorIndex`). After each successful index it broadcasts `csm:invalidate` (the
   index is ready), then sends `csm:warm` to each listening worker in turn (it
   waits for the matching `csm:warmed`, at most 2 min): the worker builds a
   search for the new index (`refreshRetriever`) and swaps it in, serving the

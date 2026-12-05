@@ -130,10 +130,10 @@ export async function readVectorIndexHealth(blobs: BlobStorePort): Promise<Vecto
  * probe-query embeddings to calibrate nprobes against (calibrateNprobes: the
  * knee of the recall curve, capped at TARGET_RECALL). It calibrates afresh
  * when the index was (re)trained this run, was never calibrated, was
- * calibrated by another method or probe-query set (`calibrationKey`), or
- * `freshCalibration` asks (the first run after a server start) with real
- * probe queries; never below the count the last calibration chose after
- * RECALIBRATE_GROWTH since it, or at a server start on sampled probes. Non-fatal throughout — failures are logged and recorded in
+ * calibrated by another method or probe-query set (`calibrationKey`); and
+ * after RECALIBRATE_GROWTH since the last calibration, never below the count
+ * it chose. Only a change recalibrates: a server start on its own does not
+ * (it re-measured the same index for ~18 min at org scale). Non-fatal throughout — failures are logged and recorded in
  * `lastError`; a failed retrain keeps the old index and the counter. Returns
  * the record, or null when there is no vector index (no table, or below
  * minRows).
@@ -151,8 +151,6 @@ export async function maintainVectorIndex(
     probes?: () => Promise<number[][]>;
     /** Where `probes` come from (calibrationKey()); default: sampled chunks. */
     calibrationKey?: string;
-    /** Recalibrate afresh this run (the first after a server start). */
-    freshCalibration?: boolean;
   },
 ): Promise<VectorIndexHealth | null> {
   const log = opts.log ?? ((msg: string) => console.error(`[knowledge-core] ${msg}`));
@@ -246,16 +244,14 @@ export async function maintainVectorIndex(
   const trigger = record.nprobes == null ? 'first'
     : trained ? 'training'
     : record.calibrationKey !== key ? 'method'
-    : opts.freshCalibration ? 'start'
     : sinceCalibration >= RECALIBRATE_GROWTH * after.rowCount ? 'growth'
     : null;
   if (opts.probes && trigger && probeStore.vectorSearchIds && probeStore.vectorSearchExactIds) {
     if (trigger === 'growth') record.rowsAddedSinceCalibration = 0; // a failed attempt waits for the next growth too
     // Between trainings the partitions only gain rows, so the probes needed
     // never shrink — and sampled probes come mostly from the repos a run
-    // changed, so fit alone they could drop the count earlier repos need. A
-    // server start measures afresh only on real queries, the same each time.
-    const floored = trigger === 'growth' || (trigger === 'start' && !realQueries);
+    // changed, so fit alone they could drop the count earlier repos need.
+    const floored = trigger === 'growth';
     try {
       const queries = await opts.probes();
       if (queries.length > 0) {
@@ -283,7 +279,6 @@ export async function maintainVectorIndex(
           first: '',
           training: ', recalibrated after training',
           method: ', recalibrated for a new method or probe queries',
-          start: ', recalibrated at server start',
           growth: `, recalibrated after +${sinceCalibration} rows`,
         }[trigger];
         const curve = c.curve.map((p) => `${p.nprobes}:${p.recall.toFixed(2)}/${Math.round(p.ms)}ms`).join(' ');

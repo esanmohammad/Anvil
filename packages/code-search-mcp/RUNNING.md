@@ -341,9 +341,10 @@ the auto-calibrated IVF partitions probed per query.
 vector recall@10 against an exact search at rising probe counts and picks the
 knee: the fewest probes with recall of at least 0.90 where doubling them
 would add less than 2 points, and never more than the fewest that reach
-0.95. It recalibrates on the first index run after each server start, every
-10% of rows written, and after each retrain (by default at 30% of rows
-written). Until a calibration has run, queries use 150 probes. The index log
+0.95. It recalibrates only when something changed: every 10% of rows
+written, after each retrain (by default at 30% of rows written), and when the
+method or the query file changes. A restart or deploy on its own does not
+recalibrate (at org scale a calibration reads the index for ~18 min). Until a calibration has run, queries use 150 probes. The index log
 line shows the choice and the recall curve, e.g.
 `nprobes=150 (target, recall@10 0.960 on 16 real queries, …; curve … 104:0.93/… 150:0.96/… 210:0.96/…)`.
 

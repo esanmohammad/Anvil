@@ -635,9 +635,6 @@ export class KnowledgeIndexer {
     opts?: {
       onProgress?: (msg: string) => void;
       onDetailedProgress?: (progress: IndexProgress) => void;
-      /** Recalibrate the vector index's nprobes afresh this run (the first
-       *  after a server start), not only after a training or growth. */
-      freshCalibration?: boolean;
     },
   ): Promise<IndexStats> {
     const log = opts?.onProgress ?? (() => {});
@@ -787,7 +784,6 @@ export class KnowledgeIndexer {
     const realQueries = await readCalibrationQueries(storage.blobs, log);
     const calibration = {
       calibrationKey: calibrationKey({ realQueriesHash: realQueries ? contentHash(JSON.stringify(realQueries)).slice(0, 12) : undefined }),
-      freshCalibration: opts?.freshCalibration,
     };
     const probes = async (): Promise<number[][]> => {
       if (realQueries) return createEmbeddingProvider(config.embedding).embed(realQueries);
@@ -1091,7 +1087,6 @@ export class KnowledgeIndexer {
       onProgress?: (msg: string) => void;
       onDetailedProgress?: (progress: IndexProgress) => void;
       force?: boolean;
-      freshCalibration?: boolean;
     },
   ): Promise<IndexStats> {
     // Phase 1: Build KB (fast)
@@ -1319,8 +1314,6 @@ export async function indexFromPath(
     force?: boolean;
     /** Explicit config — overrides the default project-yaml/env lookup. */
     config?: KnowledgeConfig;
-    /** Recalibrate nprobes afresh (a server's first run after it starts). */
-    freshCalibration?: boolean;
   },
 ): Promise<IndexStats> {
   const log = opts?.onProgress ?? (() => {});

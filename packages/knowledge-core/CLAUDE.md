@@ -154,9 +154,7 @@ store, hybrid retrieval, project graph, structural hashing, repo profiling.
   index (several GB at 1M rows); it prunes dataset versions older than
   `CODE_SEARCH_LANCE_RETENTION_HOURS` (default 1). It calibrates `nprobes`
   afresh after a (re)training, when the method or probe-query set changed
-  (`calibrationKey`), or for an index never calibrated; again on the first
-  run after a server start (`freshCalibration`) — afresh with real queries,
-  else never below the current count; and once rows written since the last
+  (`calibrationKey`), or for an index never calibrated; and once rows written since the last
   calibration reach 10% of the table (new rows go to the existing
   partitions, so rows unlike the training data need more probes long before
   a retrain), never below the current count, as sampled probes come mostly
