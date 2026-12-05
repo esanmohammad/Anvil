@@ -60,7 +60,8 @@ const EXPANSION_ROWS_PER_SEED = 100;
 // excluded from BOTH vector and BM25 search before retrieval even runs. That
 // pre-filter was the dominant exact-symbol recall loss. Callers still scope
 // explicitly via `repos`/`repoFilter`; opt the auto-router back in per-deploy.
-const AUTO_ROUTE_REPOS =
+// buildRetriever builds the router only when this is on.
+export const AUTO_ROUTE_REPOS =
   process.env.CODE_SEARCH_AUTO_ROUTE === '1' || process.env.CODE_SEARCH_AUTO_ROUTE === 'true';
 
 // RRF rank constant. The TREC default (60) deliberately flattens rank gaps —

@@ -188,7 +188,9 @@ store, hybrid retrieval, project graph, structural hashing, repo profiling.
 - `QueryRouter` / `createQueryRouter` (`src/query-router.ts`) — embeds
   repo profiles + query, picks `'all'` or `'filtered'` strategy. The
   retriever consults it only when `CODE_SEARCH_AUTO_ROUTE=1` (off by
-  default: its hard repo pre-filter cost exact-symbol recall).
+  default: its hard repo pre-filter cost exact-symbol recall), and
+  `buildRetriever` builds it only then (building parses
+  `profile_embeddings.json` synchronously, which blocked workers at swaps).
 
 ### LLM-driven
 - `profileProject` / `loadProfile` / `loadAllProfiles` (`src/repo-profiler.ts`)
