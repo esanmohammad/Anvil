@@ -222,17 +222,18 @@ interface LLMInferredEdge {
 
 /**
  * Parse the JSON array of an LLM reply, tolerating markdown fences and prose
- * around it. A reply cut off at the output limit has no closing `]`: its
- * complete objects are kept and `truncated` is set.
+ * around it. `complete`: the whole array was read. A reply cut off at the
+ * output limit has no closing `]` (its complete objects are still returned);
+ * a reply without an array returns none.
  */
-function parseJsonArray(raw: string): { items: LLMInferredEdge[]; truncated: boolean } {
+function parseJsonArray(raw: string): { items: LLMInferredEdge[]; complete: boolean } {
   const cleaned = raw.trim().replace(/^```(?:json)?\s*\n?/i, '').replace(/\n?\s*```$/i, '').trim();
   try {
     const parsed = JSON.parse(cleaned);
-    return { items: Array.isArray(parsed) ? parsed : [], truncated: false };
+    return Array.isArray(parsed) ? { items: parsed, complete: true } : { items: [], complete: false };
   } catch { /* walk the array below */ }
   const start = cleaned.indexOf('[');
-  if (start < 0) return { items: [], truncated: false };
+  if (start < 0) return { items: [], complete: false };
   const items: LLMInferredEdge[] = [];
   let depth = 0;
   let inString = false;
@@ -253,10 +254,10 @@ function parseJsonArray(raw: string): { items: LLMInferredEdge[]; truncated: boo
         try { items.push(JSON.parse(cleaned.slice(objectStart, i + 1))); } catch { /* skip a malformed object */ }
       }
     } else if (ch === ']' && depth === 0) {
-      return { items, truncated: false };
+      return { items, complete: true };
     }
   }
-  return { items, truncated: true };
+  return { items, complete: false };
 }
 
 /**
@@ -271,17 +272,20 @@ function toEdgeType(raw: string): CrossRepoEdge['edgeType'] {
   return match ?? 'llm-inferred';
 }
 
-/** Orphans per Phase B call. Their edges must fit one reply's output limit:
- *  a single call for 921 orphans was cut off and parsed to no edges at all. */
+/** Orphans per Phase B call, so the edges of one batch fit a reply's output
+ *  limit (8k tokens). */
 const ORPHAN_BATCH = 25;
 /** Other repos of the batch's domain sent along as candidate other ends. */
 const DOMAIN_CONTEXT = 40;
+/** Most-connected repos of other domains sent with every batch, as candidates
+ *  for cross-domain links (shared auth, notifications, gateways). */
+const CROSS_DOMAIN_HUBS = 15;
 /** Phase B calls in flight at once. */
 const CALL_CONCURRENCY = 4;
-/** Each batch's parsed answer, keyed by a hash of its model + prompt. */
+/** Each batch's complete parsed answer, keyed by a hash of provider + model + prompt. */
 const ANSWERS_KEY = 'service_mesh_answers.json';
 
-/** A repo reached by any edge of these is not an orphan. */
+/** A repo another repo's edge reaches is not an orphan. */
 type LinkedPair = { sourceRepo: string; targetRepo: string };
 
 const slim = (p: RepoProfile): SlimProfile => ({
@@ -292,14 +296,33 @@ const slim = (p: RepoProfile): SlimProfile => ({
   technologies: p.technologies,
 });
 
+/** Distinct other repos each repo is linked with. Self-edges (a monorepo's
+ *  workspace packages depending on each other) link a repo to nothing. */
+function linkDegrees(edges: LinkedPair[]): Map<string, number> {
+  const partners = new Map<string, Set<string>>();
+  const add = (a: string, b: string) => {
+    if (!partners.has(a)) partners.set(a, new Set());
+    partners.get(a)!.add(b);
+  };
+  for (const e of edges) {
+    if (e.sourceRepo === e.targetRepo) continue;
+    add(e.sourceRepo, e.targetRepo);
+    add(e.targetRepo, e.sourceRepo);
+  }
+  return new Map([...partners].map(([repo, set]) => [repo, set.size]));
+}
+
 /**
  * Phase B: Use an LLM to infer connections for orphan repos (repos no edge in
- * `existingEdges` reaches). Orphans go out in batches of ORPHAN_BATCH from one
- * domain, each with up to DOMAIN_CONTEXT other repos of that domain (connected
- * ones first, the likely other ends), so every reply fits the output limit. A
- * batch whose prompt is unchanged reuses its answer stored in `blobs` instead
- * of calling the LLM again; a failed batch is asked again next run, and only
- * if every batch fails does this throw.
+ * `existingEdges` links to another repo). Orphans go out in batches of
+ * ORPHAN_BATCH from one domain, so every reply fits the output limit. Each
+ * batch also carries up to DOMAIN_CONTEXT other repos of that domain and the
+ * CROSS_DOMAIN_HUBS most-connected repos of other domains, the likely other
+ * ends, most-connected first. A batch whose prompt is unchanged reuses its
+ * answer stored in `blobs` instead of calling the LLM again. A failed batch,
+ * a reply cut off at the output limit or one without a JSON array is not
+ * stored, so it is asked again next run; only if every batch fails does this
+ * throw.
  */
 export async function inferOrphanConnections(
   profiles: RepoProfile[],
@@ -312,63 +335,67 @@ export async function inferOrphanConnections(
   },
 ): Promise<CrossRepoEdge[]> {
   const log = opts?.log ?? (() => {});
-  const connectedRepos = new Set<string>();
-  for (const edge of existingEdges) {
-    connectedRepos.add(edge.sourceRepo);
-    connectedRepos.add(edge.targetRepo);
-  }
-  if (profiles.every(p => connectedRepos.has(p.name))) return [];
+  const degree = linkDegrees(existingEdges);
+  const isOrphan = (p: RepoProfile) => !degree.has(p.name);
+  if (!profiles.some(isOrphan)) return [];
+  // Most-connected first, then by name: a stable order, so unchanged inputs
+  // yield the same prompts (and so the stored answers) run after run.
+  const byLinks = (a: RepoProfile, b: RepoProfile) =>
+    (degree.get(b.name) ?? 0) - (degree.get(a.name) ?? 0) || a.name.localeCompare(b.name);
 
-  // Same-domain batches in a stable order, so an unchanged domain yields the
-  // same prompts (and so the stored answers) run after run.
   const byDomain = new Map<string, RepoProfile[]>();
   for (const p of profiles) {
     const domain = p.domain || 'unknown';
     if (!byDomain.has(domain)) byDomain.set(domain, []);
     byDomain.get(domain)!.push(p);
   }
+  const hubs = profiles.filter(p => !isOrphan(p)).sort(byLinks);
   const batches: Array<{ domain: string; orphans: RepoProfile[]; context: RepoProfile[] }> = [];
   for (const domain of [...byDomain.keys()].sort()) {
-    const members = byDomain.get(domain)!.slice().sort((a, b) => a.name.localeCompare(b.name));
-    const domainOrphans = members.filter(p => !connectedRepos.has(p.name));
-    const candidates = [...members.filter(p => connectedRepos.has(p.name)), ...domainOrphans];
+    const members = byDomain.get(domain)!.slice().sort(byLinks);
+    const domainOrphans = members.filter(isOrphan);
+    const otherHubs = hubs.filter(p => (p.domain || 'unknown') !== domain).slice(0, CROSS_DOMAIN_HUBS);
     for (let i = 0; i < domainOrphans.length; i += ORPHAN_BATCH) {
       const batch = domainOrphans.slice(i, i + ORPHAN_BATCH);
       const inBatch = new Set(batch.map(p => p.name));
-      batches.push({ domain, orphans: batch, context: [...batch, ...candidates.filter(p => !inBatch.has(p.name)).slice(0, DOMAIN_CONTEXT)] });
+      const neighbours = members.filter(p => !inBatch.has(p.name)).slice(0, DOMAIN_CONTEXT);
+      batches.push({ domain, orphans: batch, context: [...batch, ...neighbours, ...otherHubs] });
     }
   }
 
   const model = opts?.model ?? getLlmModel();
+  const provider = opts?.provider ?? 'claude';
   const stored = (opts?.blobs ? await opts.blobs.getJson<Record<string, LLMInferredEdge[]>>(ANSWERS_KEY).catch(() => null) : null) ?? {};
   const answers: Record<string, LLMInferredEdge[]> = {};
-  const inferred: LLMInferredEdge[] = [];
+  const perBatch: LLMInferredEdge[][] = [];
   let calls = 0;
   const failures: string[] = [];
 
   let next = 0;
   const lane = async (): Promise<void> => {
     while (next < batches.length) {
-      const { domain, orphans, context } = batches[next++];
-      const userPrompt = `The following repos have NO detected connections to any other repo:\n${JSON.stringify(orphans.map(p => p.name), null, 2)}\n\nHere are profiles of those repos and their domain neighbors:\n${JSON.stringify(context.map(slim), null, 2)}\n\nIdentify likely connections between these orphan repos and any other repo listed above.`;
-      const key = createHash('sha256').update(`${model}\n${SYSTEM_PROMPT}\n${userPrompt}`).digest('hex');
-      let items = stored[key];
-      if (!items) {
-        calls++;
-        try {
-          const result = await runLLM(userPrompt, SYSTEM_PROMPT, { model, provider: opts?.provider, timeoutMs: 300_000 });
-          const parsed = parseJsonArray(result.result);
-          if (parsed.truncated) {
-            log(`Phase B: the reply for ${orphans.length} orphan(s) of "${domain}" was cut off at the output limit; kept its ${parsed.items.length} complete edge(s).`);
-          }
-          items = parsed.items;
-        } catch (err) {
-          failures.push(err instanceof Error ? err.message : String(err));
-          continue; // not stored: asked again next run
-        }
+      const index = next++;
+      const { domain, orphans, context } = batches[index];
+      const userPrompt = `The following repos have NO detected connections to any other repo:\n${JSON.stringify(orphans.map(p => p.name), null, 2)}\n\nHere are profiles of those repos, their domain neighbors and the most-connected repos of other domains:\n${JSON.stringify(context.map(slim), null, 2)}\n\nIdentify likely connections between these orphan repos and any other repo listed above.`;
+      const key = createHash('sha256').update(`${provider}\n${model}\n${SYSTEM_PROMPT}\n${userPrompt}`).digest('hex');
+      if (stored[key]) {
+        perBatch[index] = answers[key] = stored[key];
+        continue;
       }
-      answers[key] = items;
-      inferred.push(...items);
+      calls++;
+      try {
+        const result = await runLLM(userPrompt, SYSTEM_PROMPT, { model, provider: opts?.provider, timeoutMs: 300_000 });
+        const parsed = parseJsonArray(result.result);
+        perBatch[index] = parsed.items;
+        if (parsed.complete) answers[key] = parsed.items;
+        else if (parsed.items.length > 0) {
+          log(`Phase B: the reply for ${orphans.length} orphan(s) of "${domain}" was cut off at the output limit; kept its ${parsed.items.length} complete edge(s), asked again next run.`);
+        } else {
+          log(`Phase B: the reply for ${orphans.length} orphan(s) of "${domain}" had no JSON array of edges; asked again next run.`);
+        }
+      } catch (err) {
+        failures.push(err instanceof Error ? err.message : String(err));
+      }
     }
   };
   await Promise.all(Array.from({ length: Math.min(CALL_CONCURRENCY, batches.length) }, lane));
@@ -379,9 +406,11 @@ export async function inferOrphanConnections(
   }
   log(`Phase B: ${batches.length} batch(es), ${batches.length - calls} reused unchanged, ${calls} LLM call(s).`);
   if (opts?.blobs) {
-    // Only this run's batches, so answers for prompts that no longer occur go.
+    // Only this run's complete answers, so answers for prompts that no longer occur go.
     await opts.blobs.putJson(ANSWERS_KEY, answers).catch((err) => log(`Phase B: storing the answers failed: ${err}`));
   }
+  // In batch order, whichever reply came back first, so equal inputs give equal edges.
+  const inferred = perBatch.flatMap((items) => items ?? []);
 
   // Validate repo names exist and confidence threshold
   const profileNames = new Set(profiles.map(p => p.name));
@@ -441,12 +470,8 @@ export async function inferServiceMesh(
 
   // Identify orphans
   const linked: LinkedPair[] = [...deterministicEdges, ...(opts?.knownEdges ?? [])];
-  const connectedRepos = new Set<string>();
-  for (const edge of linked) {
-    connectedRepos.add(edge.sourceRepo);
-    connectedRepos.add(edge.targetRepo);
-  }
-  const orphanCount = profiles.filter(p => !connectedRepos.has(p.name)).length;
+  const degree = linkDegrees(linked);
+  const orphanCount = profiles.filter(p => !degree.has(p.name)).length;
 
   // Phase B: LLM gap-filling
   let llmEdges: CrossRepoEdge[] = [];

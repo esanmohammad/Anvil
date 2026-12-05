@@ -1,11 +1,13 @@
 /**
  * Phase B of the service-mesh inference (LLM gap-fill for orphan repos), with a
- * fake OpenAI-compatible gateway: an orphan is a repo no edge reaches —
- * code-signal edges included; orphans go out in small same-domain batches, so
- * each reply fits the output limit; a reply cut off at that limit keeps its
- * complete edges and says so; a batch whose input is unchanged reuses its
- * stored answer instead of calling the LLM again; and if every batch fails,
- * the failure is reported instead of "0 edges".
+ * fake OpenAI-compatible gateway: an orphan is a repo no edge links to another
+ * repo — code-signal edges included, self-edges not; orphans go out in small
+ * same-domain batches, with the most-connected repos of other domains as
+ * candidates, so each reply fits the output limit; a reply cut off at that
+ * limit keeps its complete edges and says so; a batch whose input is unchanged
+ * reuses its stored complete answer instead of calling the LLM again; edges
+ * come back in batch order; and if every batch fails, the failure is reported
+ * instead of "0 edges".
  */
 
 import { describe, it, before, after, beforeEach } from 'node:test';
@@ -43,7 +45,7 @@ const memoryBlobs = () => {
 describe('service mesh Phase B (LLM gap-fill for orphan repos)', () => {
   let server: Server;
   const prompts: string[] = [];
-  let answer: (userPrompt: string) => { status?: number; content?: string } = () => ({ content: '[]' });
+  let answer: (userPrompt: string) => { status?: number; content?: string; delayMs?: number } = () => ({ content: '[]' });
   const saved: Record<string, string | undefined> = {};
 
   before(async () => {
@@ -55,10 +57,12 @@ describe('service mesh Phase B (LLM gap-fill for orphan repos)', () => {
         const user = body.messages.find((m) => m.role === 'user')?.content ?? '';
         prompts.push(user);
         const a = answer(user);
-        res.writeHead(a.status ?? 200, { 'content-type': 'application/json' });
-        res.end(a.status && a.status >= 400
-          ? JSON.stringify({ error: 'gateway down' })
-          : JSON.stringify({ choices: [{ message: { content: a.content ?? '[]' } }] }));
+        setTimeout(() => {
+          res.writeHead(a.status ?? 200, { 'content-type': 'application/json' });
+          res.end(a.status && a.status >= 400
+            ? JSON.stringify({ error: 'gateway down' })
+            : JSON.stringify({ choices: [{ message: { content: a.content ?? '[]' } }] }));
+        }, a.delayMs ?? 0);
       });
     });
     await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
@@ -93,6 +97,28 @@ describe('service mesh Phase B (LLM gap-fill for orphan repos)', () => {
     assert.ok(log.some((m) => m.startsWith('Phase B: 1 orphan repo(s)')), log.join('\n'));
   });
 
+  it('a self-edge (a monorepo\'s packages linking each other) does not make a repo linked', async () => {
+    await inferServiceMesh([profile('mono'), profile('b')], { knownEdges: [{ sourceRepo: 'mono', targetRepo: 'mono' }] });
+    assert.deepEqual(orphansIn(prompts[0]).sort(), ['b', 'mono']);
+  });
+
+  it('each batch also offers the most-connected repos of other domains', async () => {
+    await inferServiceMesh([profile('email-gateway', 'email'), profile('auth-service', 'identity'), profile('users-api', 'identity')], {
+      knownEdges: [{ sourceRepo: 'users-api', targetRepo: 'auth-service' }],
+    });
+    assert.equal(prompts.length, 1);
+    assert.deepEqual(orphansIn(prompts[0]), ['email-gateway']);
+    assert.match(prompts[0].slice(prompts[0].indexOf('\n\nHere')), /"name": "auth-service"/);
+  });
+
+  it('returns the edges in batch order, whichever reply comes back first', async () => {
+    answer = (p) => (orphansIn(p)[0].startsWith('a')
+      ? { content: JSON.stringify([edge('a-0', 'a-1')]), delayMs: 150 }
+      : { content: JSON.stringify([edge('b-0', 'b-1')]) });
+    const edges = await inferServiceMesh([profile('a-0', 'a'), profile('a-1', 'a'), profile('b-0', 'b'), profile('b-1', 'b')]);
+    assert.deepEqual(edges.map((e) => `${e.sourceRepo}->${e.targetRepo}`), ['a-0->a-1', 'b-0->b-1']);
+  });
+
   it('sends the orphans in batches of at most 25 from one domain', async () => {
     const billing = Array.from({ length: 30 }, (_, i) => profile(`bill-${i}`, 'billing'));
     const auth = Array.from({ length: 10 }, (_, i) => profile(`auth-${i}`, 'auth'));
@@ -125,6 +151,22 @@ describe('service mesh Phase B (LLM gap-fill for orphan repos)', () => {
     assert.deepEqual(second, first);
     await inferServiceMesh([profile('a', 'billing', 'now also sends invoices'), profile('b')], { blobs });
     assert.equal(prompts.length, 2, 'a changed profile asks again');
+  });
+
+  it('does not store a cut-off reply or one without a JSON array: those batches are asked again', async () => {
+    const blobs = memoryBlobs();
+    const repos = [profile('a'), profile('b')];
+    answer = () => ({ content: `[${JSON.stringify(edge('a', 'b'))},{"source":"b"` });
+    await inferServiceMesh(repos, { blobs });
+    await inferServiceMesh(repos, { blobs });
+    assert.equal(prompts.length, 2, 'cut off: asked again');
+
+    answer = () => ({ content: 'I could not identify any connections.' });
+    const log: string[] = [];
+    await inferServiceMesh(repos, { blobs, onProgress: (m) => log.push(m) });
+    await inferServiceMesh(repos, { blobs });
+    assert.equal(prompts.length, 4, 'no array: asked again');
+    assert.ok(log.some((m) => /no JSON array/.test(m)), log.join('\n'));
   });
 
   it('keeps the batches that worked when one fails, and reports when all fail', async () => {
