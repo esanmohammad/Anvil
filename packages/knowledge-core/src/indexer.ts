@@ -16,7 +16,7 @@ import { correlateCrossRepoEdges, CROSS_REPO_SIGNALS_VERSION } from './cross-rep
 import { getWorkingTreeStateAsync, sameWorkingTreeState } from './git-diff.js';
 import type { WorkingTreeState } from './git-diff.js';
 import type { CrossRepoSignals } from './cross-repo-detector.js';
-import { HybridRetriever } from './retriever.js';
+import { HybridRetriever, AUTO_ROUTE_REPOS } from './retriever.js';
 import { loadKnowledgeConfig, getKnowledgeBasePath } from '@esankhan3/anvil-knowledge-core';
 import type { KnowledgeConfig } from '@esankhan3/anvil-knowledge-core';
 import type { CodeChunk, IndexStats, WorkspaceMap, GraphifyOutput } from '@esankhan3/anvil-knowledge-core';
@@ -1673,15 +1673,20 @@ async function buildRetriever(
     // Reranker module unavailable — proceed without
   }
 
-  // Create query router (WS-8) — routes queries to relevant repos
+  // Create query router (WS-8) — routes queries to relevant repos. Only when
+  // auto-routing is on: the retriever never consults it otherwise, and building
+  // it parses profile_embeddings.json synchronously (tens of MB at org scale),
+  // blocking a worker at every retriever swap.
   let queryRouter = null;
-  try {
-    queryRouter = await createQueryRouter(project, embedder, config);
-    if (queryRouter) {
-      console.error(`[knowledge] Query router ready (${queryRouter.repoCount} repo profiles)`);
+  if (AUTO_ROUTE_REPOS) {
+    try {
+      queryRouter = await createQueryRouter(project, embedder, config);
+      if (queryRouter) {
+        console.error(`[knowledge] Query router ready (${queryRouter.repoCount} repo profiles)`);
+      }
+    } catch {
+      // Query routing unavailable — search all repos
     }
-  } catch {
-    // Query routing unavailable — search all repos
   }
 
   return new HybridRetriever(vectorStore, embedder, graphStore, {
