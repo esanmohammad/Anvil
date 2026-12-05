@@ -190,8 +190,13 @@ store, hybrid retrieval, project graph, structural hashing, repo profiling.
   as `profiledBy`.
 - `inferServiceMesh` (`src/service-mesh-inferrer.ts`) — Phase A
   deterministic endpoint matching (similarity-scored) + Phase B LLM
-  gap-fill for orphan repos (configured model, as for profiling). `buildKB`
-  runs it only when `isLlmAvailable()`.
+  gap-fill for orphan repos (configured model, as for profiling): repos no
+  edge links to another repo, code-signal edges (`knownEdges`) included and
+  self-edges not, sent 25 per call from one domain with the most-connected
+  repos of other domains as candidates, so each reply fits the output limit;
+  each batch's complete answer is stored (`service_mesh_answers.json`) and
+  reused while its prompt is unchanged. `buildKB` runs it only when
+  `isLlmAvailable()`.
 - `runLLM` / `runClaude` / `runGemini` / `isLlmAvailable` /
   `getLlmModel` / `resetLlmConfig` (`src/claude-runner.ts`) — **deprecated re-export**
   of `@anvil/agent-core`'s `single-shot.ts`. Kept so existing importers
