@@ -270,10 +270,10 @@ export class VectorStore implements VectorStorePort {
 
   /** Build each full-text index (FTS_INDEXES) that is missing or was built
    *  with an older config, after adding any derived column the table lacks.
-   *  An existing current index is left alone: rows appended since are still
-   *  searched (unindexed rows are scanned) and optimizeIndexes() folds them
-   *  in, so a cycle's cost tracks what changed, not the corpus size. Write
-   *  path only. */
+   *  An existing current index is left alone: term (MatchQuery) queries
+   *  still search rows appended since (unindexed rows are scanned), but
+   *  PhraseQuery does not, and optimizeIndexes() folds them in, so a cycle's
+   *  cost tracks what changed, not the corpus size. Write path only. */
   async ensureFtsIndex(): Promise<void> {
     if (!this.table) return;
     await this.ensureColumns();
@@ -720,7 +720,8 @@ export class VectorStore implements VectorStorePort {
   /** Exact-phrase search over the code text (tantivy PhraseQuery) — multi-token
    *  literals (error strings, exact statements) match as an adjacent phrase
    *  instead of a bag of tokens. Requires the FTS index built withPosition;
-   *  until the next reindex provides that, this returns [] (non-fatal). */
+   *  until the next reindex provides that, this returns [] (non-fatal). Sees
+   *  only indexed rows until optimizeIndexes() (unindexed-reads.test.ts). */
   async phraseSearch(queryText: string, limit: number = 20, filter?: string): Promise<ScoredChunk[]> {
     if (!this.executor) return [];
     try {

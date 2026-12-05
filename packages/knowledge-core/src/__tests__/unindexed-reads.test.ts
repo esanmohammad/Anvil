@@ -51,7 +51,7 @@ const baseRows = Array.from({ length: BASE }, (_, i) =>
 /** Appended after every index was built: no index covers them. */
 const fresh = [
   row('n0', 'fresh', 'fresh/quokka.ts', 'renderQuokkaTemplate',
-    'renderQuokkaTemplate xylophonequark failed to render quokka template', far(0), 'QuokkaView'),
+    'renderQuokkaTemplate xylophonequark frobZorblax failed to render quokka template', far(0), 'QuokkaView'),
   row('n1', 'fresh', 'fresh/wombat.ts', 'deleteMeWombat', 'deleteMeWombat wombatonly gone without trace', far(1)),
   row('n2', 'fresh', 'fresh/other.ts', 'otherFreshThing', 'otherFreshThing numbatonly stays here', far(2)),
 ];
@@ -60,7 +60,7 @@ const fresh = [
  *  and (optional) words only its compound identifier holds — for the
  *  split-column query of fullTextSearch. */
 interface Probe { word: string; phrase: string; substring: string; split?: string }
-const n0Probe: Probe = { word: 'xylophonequark', phrase: 'failed to render quokka template', substring: 'QuokkaTempl', split: 'quokka template' };
+const n0Probe: Probe = { word: 'xylophonequark', phrase: 'failed to render quokka template', substring: 'QuokkaTempl', split: 'zorblax' };
 const n1Probe: Probe = { word: 'wombatonly', phrase: 'gone without trace', substring: 'MeWomb' };
 const n2Probe: Probe = { word: 'numbatonly', phrase: 'numbatonly stays here', substring: 'FreshThin' };
 const b7Probe: Probe = { word: 'alpha7', phrase: 'alpha7 plain words', substring: 'seEntity7' };
@@ -110,10 +110,14 @@ async function withTable(t: { skip: (msg: string) => void }, fn: (v: VectorStore
   }
 }
 
+async function chunksTable(dir: string) {
+  const lancedb = await import('@lancedb/lancedb');
+  return (await lancedb.connect(dir)).openTable('chunks');
+}
+
 /** Every index of the table, with its unindexed row count. */
 async function unindexedByIndex(dir: string): Promise<Record<string, number>> {
-  const lancedb = await import('@lancedb/lancedb');
-  const tbl = await (await lancedb.connect(dir)).openTable('chunks');
+  const tbl = await chunksTable(dir);
   const out: Record<string, number> = {};
   for (const { name } of await tbl.listIndices()) out[name] = (await tbl.indexStats(name))?.numUnindexedRows ?? -1;
   return out;
@@ -130,9 +134,11 @@ describe('reads between a write and the next optimize', () => {
 
       const got = await reads(v, fresh[0], n0Probe);
       assert.deepEqual(got, every(got, true, { phraseSearch: false }));
-      // Only the split-column query matches 'quokka': the original column holds
-      // the whole identifier (renderquokkatemplate).
-      assert.deepEqual(ids(await v.fullTextSearch('quokka', 10)), ['n0']);
+      // Only the split-column query matches 'zorblax': the original column holds
+      // the whole identifier (frobzorblax).
+      const original = await (await chunksTable(dir)).search('zorblax', 'fts', 'contextualizedContent').select(['id']).toArray();
+      assert.deepEqual(original.map((r) => r.id), []);
+      assert.deepEqual(ids(await v.fullTextSearch('zorblax', 10)), ['n0']);
       // Ranked with the indexed rows, not after them.
       assert.equal(ids(await v.vectorSearch(fresh[0].embedding, { limit: 1, nprobes: 1 }))[0], 'n0');
       assert.deepEqual(ids(await v.vectorSearch(fresh[0].embedding, { limit: 5, filter: "repoName = 'fresh'" })).sort(), ['n0', 'n1', 'n2']);
