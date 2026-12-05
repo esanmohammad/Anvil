@@ -1396,7 +1396,7 @@ function retrieverCacheKey(project: string, config: KnowledgeConfig): string {
  *  reindex without a redeploy. Fallback for indexes written before the
  *  generation blob existed: mtimes of the local LanceDB dir + system-graph
  *  sqlite (meaningful on the fs backend only). */
-async function indexFingerprint(basePath: string, blobs: BlobStorePort): Promise<string> {
+export async function indexFingerprint(basePath: string, blobs: BlobStorePort): Promise<string> {
   try {
     const gen = await blobs.getJson<{ generation?: number }>('index_generation');
     if (gen?.generation !== undefined) return `gen:${gen.generation}`;

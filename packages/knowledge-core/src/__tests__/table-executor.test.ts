@@ -3,8 +3,9 @@
  * read builds a QuerySpec, and `buildQuery` turns it into the LanceDB query
  * for every executor. Pins the query each shape builds, and that results via
  * a loopback executor — spec sent as JSON + Float32 bytes, rows back as Arrow
- * IPC — equal the local ones for every read method, on a table with an IVF
- * index, the FTS and scalar indexes, and rows none of them holds yet.
+ * IPC — and via a RemoteExecutor on a search host over a Unix socket equal
+ * the local ones for every read method, on a table with an IVF index, the
+ * FTS and scalar indexes, and rows none of them holds yet.
  */
 
 import { describe, it, before, after } from 'node:test';
@@ -19,6 +20,9 @@ import {
   type IndexInfo, type QuerySpec, type TableExecutor,
 } from '../table-executor.js';
 import type { CodeChunk } from '../types.js';
+import type { KnowledgeConfig } from '../config.js';
+import { startSearchHost, type SearchHost } from '../search-host/server.js';
+import { RemoteExecutor, SearchHostClient } from '../search-host/client.js';
 
 /** A stand-in LanceDB table: records every builder call and answers each
  *  query with `rows`. Not thenable, like LanceDB's query builders. */
@@ -200,13 +204,16 @@ class LoopbackExecutor implements TableExecutor {
   }
 }
 
-describe('executor parity — LocalExecutor vs loopback over Arrow IPC', () => {
+describe('executor parity — LocalExecutor vs loopback over Arrow IPC and a search host', () => {
   const base = join(tmpdir(), `kc-exec-${randomBytes(5).toString('hex')}`);
   const indexed = Array.from({ length: 200 }, (_, i) => row(`c${i}`, i));
   const unindexed = Array.from({ length: 20 }, (_, i) => row(`u${i}`, 200 + i, 'freshlyAddedMarker'));
   let local: VectorStore;
   let remote: VectorStore;
   let loopback: LoopbackExecutor;
+  let hosted: VectorStore;
+  let host: SearchHost;
+  let client: SearchHostClient;
   let hostTable: any;
   let available = false;
 
@@ -228,15 +235,27 @@ describe('executor parity — LocalExecutor vs loopback over Arrow IPC', () => {
     loopback = new LoopbackExecutor(new LocalExecutor(hostTable));
     remote = VectorStore.withExecutor(loopback);
     await remote.init();
+    // The same table on a search host: project 'p' resolves to base/lancedb.
+    const socketPath = join(tmpdir(), `kc-par-${randomBytes(4).toString('hex')}.sock`);
+    host = await startSearchHost({ socketPath, config: { storage: { blob: { basePath: base } } } as KnowledgeConfig, pollMs: 0, log: () => {} });
+    client = new SearchHostClient(socketPath);
+    hosted = VectorStore.withExecutor(new RemoteExecutor(client, 'p'));
+    await hosted.init();
     local.setCalibratedNprobes(4);
     remote.setCalibratedNprobes(4);
+    hosted.setCalibratedNprobes(4);
   });
-  after(() => rmSync(base, { recursive: true, force: true }));
+  after(async () => {
+    client?.close();
+    await host?.close();
+    rmSync(base, { recursive: true, force: true });
+  });
 
-  /** Same result through both stores; returns it. */
+  /** Same result through every store; returns it. */
   async function same<T>(call: (s: VectorStore) => Promise<T>): Promise<T> {
     const want = await call(local);
     assert.deepStrictEqual(await call(remote), want);
+    assert.deepStrictEqual(await call(hosted), want, 'through the search host');
     return want;
   }
   const ids = (hits: Array<{ chunk: CodeChunk }>) => hits.map((h) => h.chunk.id);

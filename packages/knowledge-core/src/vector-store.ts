@@ -97,12 +97,13 @@ const FTS_INDEXES = [
 ];
 
 /** One LanceDB Session per cache budget in this process, shared by every
- *  store: the budget then bounds the process however many stores are open (a
- *  worker holds two while it swaps in a search for a new index), and a new
- *  store starts with what the older one cached. */
+ *  store (and by the search host's tables): the budget then bounds the
+ *  process however many stores are open (a worker holds two while it swaps
+ *  in a search for a new index), and a new store starts with what the older
+ *  one cached. */
 type LanceSession = import('@lancedb/lancedb').Session;
 const sharedSessions = new Map<string, LanceSession>();
-function sharedSession(
+export function sharedSession(
   lancedb: typeof import('@lancedb/lancedb'),
   budget: { indexCacheBytes: number; metadataCacheBytes: number },
 ): LanceSession {
@@ -166,9 +167,10 @@ export class VectorStore implements VectorStorePort {
 
   /** A store whose read methods run through `executor` (e.g. on a table
    *  another process holds) without opening LanceDB: init() does nothing and
-   *  write-path methods throw. */
-  static withExecutor(executor: TableExecutor): VectorStore {
-    const store = new VectorStore('');
+   *  write-path methods throw. `indexConfig` sets nprobes / refineFactor as
+   *  for a store opened with a path. */
+  static withExecutor(executor: TableExecutor, indexConfig?: IvfPqIndexConfig): VectorStore {
+    const store = new VectorStore('', undefined, undefined, indexConfig);
     store.executor = executor;
     store.executorOnly = true;
     return store;
