@@ -29,6 +29,13 @@ const RETRAIN_BACKOFF_MS = 24 * 3_600_000;
 
 /** Mean recall@10 (vs an exact scan) the calibrated probe count must reach. */
 const TARGET_RECALL = 0.95;
+/** Recalibrate nprobes once rows written since the last calibration reach this
+ *  share of the trained rows. optimize() files new rows under the existing
+ *  centroids, so rows unlike the training data (new repos) spread over
+ *  partitions their queries don't probe, and recall drops long before a
+ *  retrain is due (0.61 on such rows after 0.9× growth in a test). A
+ *  calibration costs one exact scan per probe query, so not every run. */
+const RECALIBRATE_GROWTH = 0.1;
 
 export type VectorIndexAction = 'ensure' | 'retrain' | 'backoff' | 'none';
 
@@ -128,6 +135,8 @@ export async function maintainVectorIndex(
   const record: VectorIndexHealth = {
     ...meta,
     rowsAddedSinceTrain: (meta?.rowsAddedSinceTrain ?? 0) + opts.rowsWritten,
+    // An older record calibrated at its training, so its count starts there.
+    rowsAddedSinceCalibration: (meta?.rowsAddedSinceCalibration ?? meta?.rowsAddedSinceTrain ?? 0) + opts.rowsWritten,
     checkedAt: new Date().toISOString(),
   };
   delete record.lastError;
@@ -190,7 +199,9 @@ export async function maintainVectorIndex(
   // Calibrate after optimize, so every row is indexed and the probes see the
   // partitions readers will search.
   const probeStore = vectors as unknown as Partial<RecallProbe>;
-  if (opts.probes && (trained || record.nprobes == null) && probeStore.vectorSearchIds && probeStore.vectorSearchExactIds) {
+  const grown = record.nprobes != null && !trained
+    && record.rowsAddedSinceCalibration! >= RECALIBRATE_GROWTH * (record.trainedRows ?? after.rowCount);
+  if (opts.probes && (trained || grown || record.nprobes == null) && probeStore.vectorSearchIds && probeStore.vectorSearchExactIds) {
     try {
       const queries = await opts.probes();
       if (queries.length > 0) {
@@ -198,8 +209,9 @@ export async function maintainVectorIndex(
         const c = await calibrateNprobes(probeStore as RecallProbe, queries, {
           k: 10, target: TARGET_RECALL, maxNprobes: record.numPartitions ?? Math.max(1, Math.round(Math.sqrt(after.rowCount))),
         });
-        Object.assign(record, { nprobes: c.nprobes, calibratedRecall: c.recall, calibrationQueries: queries.length });
-        outcome = `${outcome ? `${outcome}; ` : ''}nprobes=${c.nprobes} (recall@10 ${c.recall.toFixed(3)} on ${queries.length} probes, ${Date.now() - started}ms)`;
+        const growth = grown ? `, recalibrated after +${record.rowsAddedSinceCalibration} rows` : '';
+        Object.assign(record, { nprobes: c.nprobes, calibratedRecall: c.recall, calibrationQueries: queries.length, rowsAddedSinceCalibration: 0 });
+        outcome = `${outcome ? `${outcome}; ` : ''}nprobes=${c.nprobes} (recall@10 ${c.recall.toFixed(3)} on ${queries.length} probes, ${Date.now() - started}ms${growth})`;
       }
     } catch (err) {
       record.lastError = `nprobes calibration failed: ${err instanceof Error ? err.message : String(err)}`;

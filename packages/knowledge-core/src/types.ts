@@ -109,7 +109,11 @@ export interface VectorIndexHealth {
   numIndexedRows?: number;
   /** Rows not yet folded into the index (served by brute-force scan). */
   numUnindexedRows?: number;
-  /** IVF probes per query, calibrated at the last training: the fewest whose
+  /** Rows written since `nprobes` was last calibrated. Absent on records from
+   *  before it was tracked, where calibration happened at the last training. */
+  rowsAddedSinceCalibration?: number;
+  /** IVF probes per query, calibrated at the last training (and again after
+   *  growth, see RECALIBRATE_GROWTH): the fewest whose
    *  recall@10 against an exact scan reaches the target on query-like probes
    *  (short identifier / NL texts, which embed away from code chunks, so a
    *  probe count fit to chunk-like queries would under-probe). Readers use it

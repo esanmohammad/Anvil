@@ -152,8 +152,11 @@ store, hybrid retrieval, project graph, structural hashing, repo profiling.
   training record; then `optimize()` — skipped on a run that wrote, deleted
   and trained nothing and left no row unindexed, since it rewrites every
   index (several GB at 1M rows); it prunes dataset versions older than
-  `CODE_SEARCH_LANCE_RETENTION_HOURS` (default 1). After a (re)training — or once, for
-  an index never calibrated — it calibrates `nprobes`: the fewest IVF probes
+  `CODE_SEARCH_LANCE_RETENTION_HOURS` (default 1). After a (re)training, once
+  rows written since the last calibration reach 10% of the trained rows (new
+  rows go to the existing partitions, so rows unlike the training data need
+  more probes long before a retrain), or once for an index never calibrated —
+  it calibrates `nprobes`: the fewest IVF probes
   whose recall@10 vs an exact scan reaches 0.95 on ~100 query-like probes
   the embed run samples (entity names, the names split into words, comment
   lines — short texts embed away from code chunks, so in-distribution
