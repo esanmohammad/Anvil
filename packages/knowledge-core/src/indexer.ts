@@ -1635,9 +1635,15 @@ async function buildRetriever(
   // Vector-space safety: refuse to run if the index was embedded with a
   // different provider, model or dimension than the current config resolves
   // to. Garbage results from silent space mismatch are worse than a hard error.
+  // Every search swap runs this too, so the fs backend reads without blocking:
+  // getJson reads synchronously, and every repo's index_meta.json (1,571 files,
+  // 59.5 MB at org scale) kept a worker from answering for 0.3–7 s.
+  const blobs = storage.blobs;
   try {
     for (const entry of await listRepoNames(storage)) {
-      const meta = await readRepoIndexMeta(basePath, entry, storage.blobs);
+      const meta = blobs instanceof FsBlobStore
+        ? await blobs.getJsonNonBlocking<RepoIndexMeta>(`${entry}/index_meta.json`).catch(() => null)
+        : await readRepoIndexMeta(basePath, entry, blobs);
       if (!meta) continue;
       const built =
         (meta.embeddingProvider && meta.embeddingProvider !== 'pending' && meta.embeddingProvider !== embedder.name && `provider "${meta.embeddingProvider}"`) ||

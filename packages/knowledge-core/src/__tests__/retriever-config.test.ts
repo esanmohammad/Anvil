@@ -7,7 +7,7 @@
 
 import { describe, it, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { getRetriever, retrieverFreshnessMs } from '@esankhan3/anvil-knowledge-core';
+import { FsBlobStore, getRetriever, refreshRetriever, retrieverFreshnessMs } from '@esankhan3/anvil-knowledge-core';
 import { fn, withKbFixture } from './kb-fixture.js';
 
 describe('retriever configuration', () => {
@@ -19,6 +19,42 @@ describe('retriever configuration', () => {
       await assert.rejects(getRetriever(f.project, { ...f.config, embedding: { ...e, model: 'other-model' } }), /Vector-space mismatch/);
       await assert.rejects(getRetriever(f.project, { ...f.config, embedding: { ...e, dimensions: 16 } }), /Vector-space mismatch/);
       await assert.doesNotReject(getRetriever(f.project, f.config));
+    });
+  });
+
+  it('still refuses, at a search swap, an index re-embedded with another model', async (t) => {
+    await withKbFixture(t, async (f) => {
+      f.repo('svc', { 'a.ts': fn('aaa') });
+      await f.index();
+      const first = await getRetriever(f.project, f.config);
+      const blobs = f.storage().blobs;
+      const meta = await blobs.getJson<Record<string, unknown>>('svc/index_meta.json');
+      await blobs.putJson('svc/index_meta.json', { ...meta, embeddingModel: 'other-model' });
+      await refreshRetriever(f.project, f.config);
+      assert.equal(await getRetriever(f.project, f.config), first, 'the mismatched build was not swapped in');
+      // The same swap with the meta restored goes through, so the mismatch was the reason.
+      await blobs.putJson('svc/index_meta.json', meta);
+      await refreshRetriever(f.project, f.config);
+      assert.notEqual(await getRetriever(f.project, f.config), first, 'the matching build was swapped in');
+    });
+  });
+
+  it('reads index_meta.json for the vector-space check without blocking the event loop', async (t) => {
+    // getJson reads synchronously: at org scale (1,571 files, 59.5 MB) that
+    // blocked a worker for 0.3–7 s at every search swap.
+    await withKbFixture(t, async (f) => {
+      f.repo('svc', { 'a.ts': fn('aaa') });
+      f.repo('web', { 'b.ts': fn('bbb') });
+      await f.index();
+      const first = await getRetriever(f.project, f.config);
+      const getJson = t.mock.method(FsBlobStore.prototype, 'getJson');
+      const nonBlocking = t.mock.method(FsBlobStore.prototype, 'getJsonNonBlocking');
+      await refreshRetriever(f.project, f.config);
+      assert.notEqual(await getRetriever(f.project, f.config), first, 'the swap happened');
+      const metaKeys = (m: { mock: { calls: ReadonlyArray<{ arguments: readonly unknown[] }> } }) =>
+        m.mock.calls.map((c) => String(c.arguments[0])).filter((k) => k.endsWith('index_meta.json'));
+      assert.deepEqual(metaKeys(getJson), []);
+      assert.ok(['svc/index_meta.json', 'web/index_meta.json'].every((k) => metaKeys(nonBlocking).includes(k)));
     });
   });
 

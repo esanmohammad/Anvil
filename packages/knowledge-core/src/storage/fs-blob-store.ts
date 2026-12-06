@@ -22,6 +22,7 @@ import {
   statSync,
   renameSync,
 } from 'node:fs';
+import { readFile } from 'node:fs/promises';
 import { join, dirname, posix, sep } from 'node:path';
 import type { BlobStorePort } from './ports.js';
 
@@ -47,6 +48,22 @@ export class FsBlobStore implements BlobStorePort {
     const abs = this.resolve(key);
     if (!existsSync(abs)) return null;
     return JSON.parse(readFileSync(abs, 'utf-8')) as T;
+  }
+
+  /** getJson without blocking the event loop: getJson reads with existsSync /
+   *  readFileSync, so a serving process that reads many files (the retriever's
+   *  vector-space check reads every repo's index_meta.json, 59.5 MB at org
+   *  scale) can't answer anything until it's done. Same results as getJson. */
+  async getJsonNonBlocking<T>(key: string): Promise<T | null> {
+    const abs = this.resolve(key);
+    let text: string;
+    try {
+      text = await readFile(abs, 'utf-8');
+    } catch (err) {
+      if (!existsSync(abs)) return null;
+      throw err;
+    }
+    return JSON.parse(text) as T;
   }
 
   async putJson(key: string, value: unknown): Promise<void> {
