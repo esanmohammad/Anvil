@@ -3,15 +3,14 @@
  * search-host plan §4.9 3/4): the primary runs the host, the workers search
  * through it, index runs still write locally, the host moves to each new
  * index, status and metrics show it, and a host killed during a search is
- * restarted while the search waits for it and succeeds. The host alone gets
- * MALLOC_ARENA_MAX=4 and CODE_SEARCH_SEARCH_HOST_CACHE_MAX_BYTES as its cache
- * budget; the primary, the workers and the index child keep theirs.
+ * restarted while the search waits for it and succeeds. The host's cache
+ * budget is CODE_SEARCH_SEARCH_HOST_CACHE_MAX_BYTES when that is set.
  */
 
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
@@ -36,23 +35,6 @@ async function call(name: string, args: Record<string, unknown> = {}): Promise<s
   return text;
 }
 
-/** `name` in a process's environment as the OS shows it; null when unset. */
-function envVar(pid: number, name: string): string | null {
-  const env = process.platform === 'linux'
-    ? readFileSync(`/proc/${pid}/environ`, 'utf8').split('\0')
-    : execFileSync('ps', ['-E', '-ww', '-o', 'command=', '-p', String(pid)], { encoding: 'utf8' }).split(/\s+/);
-  const hit = env.find((kv) => kv.startsWith(`${name}=`));
-  return hit === undefined ? null : hit.slice(name.length + 1);
-}
-
-/** Pids of the children of `ppid` whose command line matches `cmd`. */
-function childPids(ppid: number, cmd: RegExp): number[] {
-  return execFileSync('ps', ['-A', '-o', 'pid=,ppid=,command='], { encoding: 'utf8' }).split('\n')
-    .map((line) => /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(line))
-    .filter((m): m is RegExpExecArray => !!m && Number(m[2]) === ppid && cmd.test(m[3]))
-    .map((m) => Number(m[1]));
-}
-
 /** The host's query count once the primary's stats poll shows at least `n`. */
 async function hostQueriesAtLeast(n: number): Promise<number> {
   let q = -1;
@@ -75,7 +57,7 @@ before(async () => {
       CODE_SEARCH_STORAGE_CACHE_MAX_BYTES: '33554432', CODE_SEARCH_SEARCH_HOST_CACHE_MAX_BYTES: '67108864',
     },
   });
-  delete env.MALLOC_ARENA_MAX; // the host's default applies
+  delete env.MALLOC_ARENA_MAX; // as on a server that doesn't set it
   p = spawnProc(BIN.mcp, ['--serve', '--port', '47408'], env);
   await waitFor(async () => (await getJson(`${BASE}/health`)).status === 200, 20_000, `health\n${p.stderr()}`);
   await waitFor(() => (p.stderr().match(/Server running for/g) ?? []).length >= 2, 20_000, 'two workers');
@@ -128,7 +110,7 @@ describe('search host (cluster)', () => {
     assert.ok(st.memory.rss > 0);
     assert.ok(st.cache.sizeBytes > 0, 'the LanceDB cache holds something after searches');
     assert.equal(st.cache.maxBytes, 67108864, 'CODE_SEARCH_SEARCH_HOST_CACHE_MAX_BYTES, not the shared 32 MiB');
-    assert.equal(st.mallocArenaMax, '4');
+    assert.equal(st.mallocArenaMax, null, 'glibc\'s default arenas: 4 cost throughput in the load test');
     assert.deepEqual(st.limits, { queries: 32, vectorQueries: 8 });
     assert.equal(st.tables[0].project, 'default');
     assert.ok(['p50', 'p95', 'max'].every((k) => typeof st.queueWaitMs[k] === 'number'));
@@ -142,28 +124,15 @@ describe('search host (cluster)', () => {
     assert.match(metrics, /^code_search_search_host_queue_wait_seconds\{quantile="0.95"\} /m);
   });
 
-  it('gives MALLOC_ARENA_MAX=4 to the host alone: not the primary or the workers', async () => {
-    const s = await status();
-    assert.equal(envVar(s.searchHost.pid, 'MALLOC_ARENA_MAX'), '4');
-    assert.equal(envVar(p.child.pid!, 'MALLOC_ARENA_MAX'), null);
-    assert.equal(s.workers.length, 2);
-    for (const w of s.workers) assert.equal(envVar(w.pid, 'MALLOC_ARENA_MAX'), null, `worker ${w.pid}`);
-  });
-
-  it('moves to the new index after a run (the index child without the host\'s arena cap)', async () => {
+  it('moves to the new index after a run', async () => {
     writeFileSync(join(ws, 'billing', 'src', 'refund.ts'), 'export function refundInvoiceTotal(id: string) {\n  return id;\n}\n');
     execFileSync('git', ['add', '-A'], { cwd: join(ws, 'billing') });
     execFileSync('git', ['-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-qm', 'refund file'], { cwd: join(ws, 'billing') });
     const version = (await status()).searchHost.stats.tables[0].version;
     const warmed = (p.stderr().match(/Search warmed after reindex/g) ?? []).length;
-    const indexing = getJson(`${BASE}/index`, {
+    const res = await getJson(`${BASE}/index`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ path: ws }),
     });
-    // The run embeds the new file (1.5 s), so its process is there to look at.
-    let indexChild: number | undefined;
-    await waitFor(() => (indexChild = childPids(p.child.pid!, /index-child\.js/)[0]) !== undefined, 10_000, 'the index child');
-    assert.equal(envVar(indexChild!, 'MALLOC_ARENA_MAX'), null);
-    const res = await indexing;
     assert.equal(res.status, 200, JSON.stringify(res.body));
     await waitFor(() => (p.stderr().match(/Search warmed after reindex/g) ?? []).length >= warmed + 2, 30_000, 'both workers to warm');
     assert.match(p.stderr(), /search host: "default" now at version \d+ \(refresh\)/);
