@@ -42,6 +42,29 @@ describe('FsBlobStore — JSON / text', () => {
     assert.equal(await s.getText('missing.md'), null);
   });
 
+  it('getJsonNonBlocking returns what getJson returns, without blocking the event loop', async () => {
+    const s = new FsBlobStore(base);
+    await s.putJson('repoA/index_meta.json', { lastIndexedSha: 'abc', n: 3 });
+    writeFileSync(join(base, 'file'), 'x');
+    writeFileSync(join(base, 'bad.json'), '{');
+    writeFileSync(join(base, 'empty.json'), '');
+    mkdirSync(join(base, 'dir.json'));
+    for (const key of ['repoA/index_meta.json', 'missing.json', 'file/index_meta.json']) {
+      assert.deepEqual(await s.getJsonNonBlocking(key), await s.getJson(key), key);
+    }
+    for (const key of ['bad.json', 'empty.json']) {
+      await assert.rejects(s.getJson(key), SyntaxError);
+      await assert.rejects(s.getJsonNonBlocking(key), SyntaxError);
+    }
+    await assert.rejects(s.getJson('dir.json'), { code: 'EISDIR' });
+    await assert.rejects(s.getJsonNonBlocking('dir.json'), { code: 'EISDIR' });
+    // getJson reads synchronously, so it resolves before a pending setImmediate runs.
+    let ticked = false;
+    setImmediate(() => { ticked = true; });
+    await s.getJsonNonBlocking('repoA/index_meta.json');
+    assert.ok(ticked, 'the event loop ran while the file was read');
+  });
+
   it('round-trips text and reports exists()', async () => {
     const s = new FsBlobStore(base);
     assert.equal(await s.exists('PROJECT_SUMMARY.md'), false);
