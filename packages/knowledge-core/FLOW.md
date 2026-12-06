@@ -185,7 +185,9 @@ embedChunks(project, config, opts):
   ├─ stream the scope's chunk files again; new chunks → batches, `concurrency` in flight;
   │  per batch: store.getVectorsByContentHash(hashes) → reuse stored vectors
   │  (first batch with hits embeds one of them and compares — same space only),
-  │  embed the rest; rows go into a buffer that store.addChunks appends once it
+  │  embed the rest (a text the provider refuses as "Content blocked" is split out
+  │  by halving the request and skipped + logged; more than max(50, 1%) fails the run);
+  │  rows go into a buffer that store.addChunks appends once it
   │  holds 4,096 rows (and at the end) — one LanceDB commit per append;
   │  progress + ETA (no inter-batch delay — 429s back off inside the embedder)
   ├─ sweep()

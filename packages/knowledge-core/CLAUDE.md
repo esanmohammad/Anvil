@@ -470,7 +470,12 @@ their vectors available for **reuse by content**: each embed batch looks up
 `contentHash` (SHA-256 of the embedded text; BTREE-indexed) and takes a
 stored vector instead of a provider call. The first batch with hits embeds
 one of those texts and compares (cosine > 0.99), so a provider / model /
-dimension change never reuses a vector. Upgrades that change chunk ids,
+dimension change never reuses a vector (a blocked probe text reuses nothing
+that run). A chunk the provider refuses as blocked content
+(`EmbeddingContentBlockedError`: "Content blocked: …", never retried) is
+skipped and logged, not a failed run (`embedSkippingBlocked` halves the
+request to find it); over max(50, 1% of the new chunks) the run fails as
+before. Upgrades that change chunk ids,
 unchanged functions in an edited file, and identical code in another repo
 are not re-embedded. The
 stale-file list is cleared once an embed applies it; `buildKB` merges into a

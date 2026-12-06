@@ -88,7 +88,8 @@ All implemented in `src/tools/`:
   shown as `50000+`) and note a hop the clock cut off.
 - **Profiles** (`profile.ts`) — `list_repos`, `get_repo_profile`. Read
   from `<KB>/<repo>/profile.json` via `loadProfile` /
-  `loadAllProfiles`.
+  `loadAllProfiles`. `list_repos` pages (100 per page, name order,
+  `offset` / `limit`) and filters by `query` words.
 - **Index** (`index-tools.ts`) — `index_status`. Reads
   `KnowledgeIndexer.getStats(project)`, including the vector-index line
   (type, partitions, training size + rows since, unindexed rows, calibrated

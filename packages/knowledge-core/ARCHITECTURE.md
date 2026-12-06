@@ -789,7 +789,13 @@ Steps:
    back off inside the embedder. Each batch first looks up its texts'
    `contentHash` (BTREE) and reuses stored vectors; the first batch with
    hits embeds one of them and compares (cosine > 0.99), so vectors from a
-   different provider / model / dimensions are never reused. Then the sweep.
+   different provider / model / dimensions are never reused. A text the
+   provider refuses as blocked content (the LiteLLM gateway's guardrails
+   answer HTTP 500 "Content blocked: …", never retried) is isolated by
+   halving the request and skipped with a log line; it is tried again when
+   its repo next changes. More than max(50, 1% of the new chunks) blocked
+   fails the run, as a provider-wide policy change. Calibration probes leave
+   blocked texts out. Then the sweep.
 6. `addChunks` the embedded rows in appends of 4,096 (one LanceDB commit
    each, so commits don't scale with chunks / batch size); then
    `ensureFtsIndex`, which builds the full-text index only when it is missing
