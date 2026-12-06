@@ -537,6 +537,16 @@ const SEARCH_HOST_STATS_MS = 5_000;
 /** Longest wait for the host to move to a new index after a run. */
 const SEARCH_HOST_REFRESH_TIMEOUT_MS = 60_000;
 
+/** The search host's environment: the primary's plus MALLOC_ARENA_MAX=4,
+ *  unless the environment sets MALLOC_ARENA_MAX (then that value wins). With
+ *  glibc's default (up to 8 arenas per core) the host's malloc keeps memory
+ *  freed by LanceDB's many threads: a 200 MB cache host grew to ~5 GB RSS on
+ *  Linux, ~1.8 GB with 4 arenas. Only the host: the primary, the workers and
+ *  the index child keep the environment as it is. */
+export function searchHostEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  return { ...env, MALLOC_ARENA_MAX: env.MALLOC_ARENA_MAX ?? '4' };
+}
+
 /** The primary's supervisor of the search host (set when it runs one). */
 let searchHost: { state: SearchHostState; refresh(): Promise<void>; stop(sig: NodeJS.Signals): void } | null = null;
 
@@ -556,6 +566,7 @@ function superviseSearchHost(socketPath: string): NonNullable<typeof searchHost>
     const c = fork(fileURLToPath(new URL('./search-host.js', import.meta.url)), [], {
       serialization: 'advanced',
       execArgv: process.execArgv.filter((a) => !a.startsWith('--inspect')),
+      env: searchHostEnv(),
     });
     child = c;
     state.pid = c.pid ?? null;
