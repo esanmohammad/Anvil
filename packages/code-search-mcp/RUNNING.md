@@ -314,11 +314,11 @@ without it.
 
 | | Runs | p95 ms at N = 1 / 4 / 8 / 16 / 32 | req/s, N ≥ 8 | RSS MiB, workers + host |
 |---|---|---|---|---|
-| Host off | 4 | 84–94 / 111–125 / 157–197 / 345–392 / 622–810 | 55–72 | 5,700–6,800 |
+| Host off | 6 | 82–94 / 111–125 / 157–235 / 345–392 / 587–810 | 55–72 | 5,700–6,900 |
 | Host on, default arenas | 4 | 73–84 / 100–133 / 152–191 / 337–392 / 637–776 | 47–61 | 3,500–4,300 |
 | Host on, 2× host cache | 1 | 69 / 94 / 161 / 343 / 994 | 44–58 | 3,500–3,800 |
 | Host on, `MALLOC_ARENA_MAX=4` | 4 | 53–68 / 107–129 / 227–260 / 430–587 / 881–1,107 | 35–43 | 1,500–1,900 |
-| Host on, `MALLOC_ARENA_MAX=8` (as shipped) | 2 | 53–63 / 89–121 / 173–183 / 349–357 / 722–908 | 46–55 | 1,600–1,900 |
+| Host on, `MALLOC_ARENA_MAX=8` (as shipped) | 4 | 47–63 / 89–121 / 170–191 / 349–382 / 692–908 | 46–55 | 1,600–1,900 |
 
 The target was p95 within 50 ms of the host-off figure for N ≤ 16, with
 less memory. The host with glibc's default arenas and with
