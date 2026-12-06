@@ -292,6 +292,28 @@ describe('search host refresh', () => {
   });
 });
 
+describe('search host stats', () => {
+  it('report the cache budget from the config and MALLOC_ARENA_MAX from the environment', async () => {
+    const arenas = process.env.MALLOC_ARENA_MAX;
+    const budgeted = { storage: { blob: { basePath: join(tmpdir(), 'kc-unused') }, cache: { dir: tmpdir(), maxBytes: 64 * 1048576, mode: 'ram' } } } as KnowledgeConfig;
+    const a = await startSearchHost({ socketPath: sockPath(), config: budgeted, pollMs: 0, log: quiet });
+    const b = await startSearchHost({ socketPath: sockPath(), pollMs: 0, log: quiet });
+    try {
+      process.env.MALLOC_ARENA_MAX = '4';
+      assert.equal(a.stats().cache.maxBytes, 64 * 1048576);
+      assert.equal(a.stats().mallocArenaMax, '4');
+      delete process.env.MALLOC_ARENA_MAX;
+      assert.equal(b.stats().cache.maxBytes, null, 'no budget: LanceDB defaults');
+      assert.equal(b.stats().mallocArenaMax, null);
+    } finally {
+      if (arenas === undefined) delete process.env.MALLOC_ARENA_MAX;
+      else process.env.MALLOC_ARENA_MAX = arenas;
+      await a.close();
+      await b.close();
+    }
+  });
+});
+
 describe('search host concurrency limits', () => {
   it('runs at most maxQueries at once; the next one waits, then completes', async (t) => {
     if (!(await lanceAvailable())) return t.skip('lancedb unavailable');

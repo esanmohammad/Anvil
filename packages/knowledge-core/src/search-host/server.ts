@@ -18,7 +18,7 @@ import { chmodSync, unlinkSync } from 'node:fs';
 import { performance } from 'node:perf_hooks';
 import type { KnowledgeConfig } from '../config.js';
 import { indexFingerprint } from '../indexer.js';
-import { resolveStorage, resolveVectorTarget } from '../storage/resolve.js';
+import { lanceCacheBudget, resolveStorage, resolveVectorTarget } from '../storage/resolve.js';
 import { sharedSession } from '../vector-store.js';
 import { LocalExecutor, decodeQuerySpec } from '../table-executor.js';
 import { FrameDecoder, FrameError, encodeFrame, type Frame, type ReplyHeader, type RequestHeader } from './protocol.js';
@@ -47,8 +47,11 @@ export interface SearchHostStats {
   pid: number;
   uptimeSec: number;
   memory: { rss: number; heapUsed: number; external: number; arrayBuffers: number };
-  /** The LanceDB Session cache (index + metadata). */
-  cache: { sizeBytes: number; items: number };
+  /** The LanceDB Session cache (index + metadata); maxBytes is its budget
+   *  from config.storage.cache, null for LanceDB's defaults. */
+  cache: { sizeBytes: number; items: number; maxBytes: number | null };
+  /** MALLOC_ARENA_MAX in this process's environment (glibc), null when unset. */
+  mallocArenaMax: string | null;
   inFlight: number;
   inFlightVector: number;
   queued: number;
@@ -358,6 +361,7 @@ class SearchHostServer implements SearchHost {
     const { rss, heapUsed, external, arrayBuffers } = process.memoryUsage();
     let sizeBytes = 0;
     let items = 0;
+    const budget = lanceCacheBudget(this.opts.config?.storage?.cache);
     for (const s of this.sessions) {
       sizeBytes += Number(s.sizeBytes());
       items += s.approxNumItems();
@@ -366,7 +370,8 @@ class SearchHostServer implements SearchHost {
       pid: process.pid,
       uptimeSec: Math.floor((Date.now() - this.startedAt) / 1000),
       memory: { rss, heapUsed, external, arrayBuffers },
-      cache: { sizeBytes, items },
+      cache: { sizeBytes, items, maxBytes: budget ? budget.indexCacheBytes + budget.metadataCacheBytes : null },
+      mallocArenaMax: process.env.MALLOC_ARENA_MAX ?? null,
       inFlight: this.inFlight,
       inFlightVector: this.inFlightVector,
       queued: this.queued,
