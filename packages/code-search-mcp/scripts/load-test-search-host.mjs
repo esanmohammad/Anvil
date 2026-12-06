@@ -25,9 +25,10 @@
  * 1000 queries ≈ this round's), and the peak and end RSS of the workers plus
  * the host (sampled every 250 ms).
  *   off         CODE_SEARCH_SEARCH_HOST unset: every worker opens LanceDB
- *   on          CODE_SEARCH_SEARCH_HOST=1 as shipped (glibc's default malloc
- *               arenas: up to 8 per CPU)
+ *   on          CODE_SEARCH_SEARCH_HOST=1 as shipped (the host alone gets
+ *               MALLOC_ARENA_MAX=4)
  *   on-arenaK   as `on`, with MALLOC_ARENA_MAX=K set on the whole server
+ *               (the host included)
  *   on-cache2x  as `on`, with CODE_SEARCH_SEARCH_HOST_CACHE_MAX_BYTES at twice
  *               the per-process budget (the VM: 4 GiB host, 2 GiB per worker)
  * MALLOC_ARENA_MAX only matters on glibc (Linux); with the host on, the

@@ -228,11 +228,11 @@ instead of one cache (plus its native memory) per worker:
   `CODE_SEARCH_SEARCH_HOST_CACHE_MAX_BYTES`, parsed as
   `STORAGE_CACHE_MAX_BYTES` is (a positive integer, else ignored), replaces
   the shared LanceDB cache budget. The primary, the workers and the index
-  child keep `CODE_SEARCH_STORAGE_CACHE_MAX_BYTES`. The host's environment
-  is the primary's, so glibc's default malloc arenas: `MALLOC_ARENA_MAX=4`
-  on the host cut its RSS by about 60% in the load test but its throughput
-  by about 30%, missing the p95 bar from 8 concurrent searches.
-  `stats.mallocArenaMax` shows the value in effect.
+  child keep `CODE_SEARCH_STORAGE_CACHE_MAX_BYTES`. Only the host gets
+  `searchHostEnv()`: `MALLOC_ARENA_MAX=4` (glibc's malloc arenas) unless
+  the environment sets it. In the load test 4 arenas cut the host's RSS by
+  about 60% and its throughput by about 30% (p95 +70–124 ms from 8
+  concurrent searches). `stats.mallocArenaMax` shows the value in effect.
 - While the host is down a worker's query waits for it (up to 10 s, then
   `search temporarily unavailable`); a query whose connection dropped is
   sent once more to the restarted host. No worker falls back to opening

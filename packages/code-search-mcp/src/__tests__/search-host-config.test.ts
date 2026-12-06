@@ -1,14 +1,28 @@
 /**
- * The config the primary gives the search host it forks, and only the host:
- * CODE_SEARCH_SEARCH_HOST_CACHE_MAX_BYTES as its LanceDB cache budget in place
- * of the shared CODE_SEARCH_STORAGE_CACHE_MAX_BYTES. The config the rest of
- * the server uses (workers, index child) stays as it was.
+ * What the primary gives the search host it forks, and only the host:
+ * MALLOC_ARENA_MAX=4 unless the environment sets it, and
+ * CODE_SEARCH_SEARCH_HOST_CACHE_MAX_BYTES as its LanceDB cache budget in
+ * place of the shared CODE_SEARCH_STORAGE_CACHE_MAX_BYTES. The env and config
+ * the rest of the server uses (workers, index child) stay as they were.
  */
 
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import type { KnowledgeConfig } from '@esankhan3/anvil-knowledge-core';
-import { searchHostConfig } from '../server.js';
+import { searchHostConfig, searchHostEnv } from '../server.js';
+
+describe('searchHostEnv', () => {
+  it('adds MALLOC_ARENA_MAX=4 to a copy of the environment', () => {
+    const env = { PATH: '/bin', CODE_SEARCH_WORKERS: '4' };
+    assert.deepEqual(searchHostEnv(env), { PATH: '/bin', CODE_SEARCH_WORKERS: '4', MALLOC_ARENA_MAX: '4' });
+    assert.deepEqual(env, { PATH: '/bin', CODE_SEARCH_WORKERS: '4' }, 'the primary\'s env (the workers\' and index child\'s) is untouched');
+  });
+
+  it('keeps a MALLOC_ARENA_MAX the environment sets', () => {
+    assert.equal(searchHostEnv({ MALLOC_ARENA_MAX: '8' }).MALLOC_ARENA_MAX, '8');
+    assert.equal(searchHostEnv({ MALLOC_ARENA_MAX: '96' }).MALLOC_ARENA_MAX, '96');
+  });
+});
 
 describe('searchHostConfig', () => {
   const shared = (): KnowledgeConfig => ({
