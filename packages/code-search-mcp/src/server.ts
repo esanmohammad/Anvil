@@ -13,10 +13,11 @@
 import { Server } from '@modelcontextprotocol/server';
 import { StdioServerTransport } from '@modelcontextprotocol/server/stdio';
 import { existsSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { fork, type ChildProcess } from 'node:child_process';
 import cluster from 'node:cluster';
+import { tmpdir } from 'node:os';
 
 import { registerSearchTools, handleSearchTool } from './tools/search.js';
 import { registerGraphTools, handleGraphTool } from './tools/graph.js';
@@ -31,6 +32,7 @@ import {
   refreshRetriever,
   KnowledgeIndexer,
   type KnowledgeConfig,
+  type SearchHostStats,
 } from '@esankhan3/anvil-knowledge-core';
 import { loadServerConfig, resolvedKnowledgeConfig } from './core/env-config.js';
 import { PACKAGE_VERSION } from './core/version.js';
@@ -38,9 +40,10 @@ import { startHttpTransport, HttpError, type AuthzDecision, type IndexRequestBod
 import type { AuthIdentity } from './middleware/auth.js';
 import { localRateHit, localRateLimiter, type RateDecision, type RateLimiter } from './middleware/rate-limit.js';
 import { ProjectRegistry, projectAccessAllowed, projectQuotaKey } from './projects/registry.js';
-import { metrics } from './observability/metrics.js';
+import { metrics, searchHostGauges } from './observability/metrics.js';
 import { getComponentLogger } from './observability/logger.js';
 import type { IndexChildMessage, IndexChildRun } from './index-child.js';
+import type { PrimaryToSearchHost, SearchHostToPrimary } from './search-host.js';
 
 const log = getComponentLogger('code-search-mcp');
 
@@ -67,6 +70,29 @@ export interface ServerContext {
   indexReady: boolean;
   startedAt: number;
   indexing: IndexingState;
+  /** Cluster worker: every worker's latest memory, from the primary. */
+  workers?: WorkerMemory[];
+  /** Cluster worker with a search host: its state, from the primary. */
+  searchHost?: SearchHostState;
+}
+
+/** The search host as the primary supervises it. */
+export interface SearchHostState {
+  up: boolean;
+  pid: number | null;
+  /** Times the primary started it again after it exited. */
+  restarts: number;
+  /** Its latest stats (polled while it is up). */
+  stats: SearchHostStats | null;
+}
+
+/** A search worker's process.memoryUsage(), in bytes. */
+export interface WorkerMemory {
+  pid: number;
+  rss: number;
+  heapUsed: number;
+  external: number;
+  arrayBuffers: number;
 }
 
 /** Create a wired MCP Server instance (shared logic for stdio and HTTP sessions) */
@@ -229,8 +255,13 @@ export async function startServer(
         ...ctx.indexing,
         elapsedMs: ctx.indexing.startedAt ? Date.now() - ctx.indexing.startedAt : null,
       },
+      ...(isReadOnlyWorker ? { workers: ctx.workers ?? [] } : {}),
+      ...(ctx.searchHost ? { searchHost: ctx.searchHost } : {}),
     }),
-    collectMetrics: () => collectIndexMetrics(ctx.projectName, resolvedKnowledgeConfig(), ctx.indexing.lastSuccess),
+    collectMetrics: async () => {
+      if (ctx.searchHost) setSearchHostGauges(ctx.searchHost);
+      await collectIndexMetrics(ctx.projectName, resolvedKnowledgeConfig(), ctx.indexing.lastSuccess);
+    },
     onIndex: (body) =>
       isReadOnlyWorker ? forwardIndexToPrimary(body) : runAdminIndex(ctx, body),
     authorize: createProjectAuthorizer(ctx, config.dataDir, rateLimiter),
@@ -282,6 +313,22 @@ export async function collectIndexMetrics(
     metrics.vectorIndexUnindexedRows.set(health.numUnindexedRows ?? 0, labels);
     if (health.trainedRows) metrics.vectorIndexGrowthRatio.set(health.rowsAddedSinceTrain / health.trainedRows, labels);
   }
+}
+
+/** The search host's gauges, from the state the primary sends. */
+function setSearchHostGauges(host: SearchHostState): void {
+  const g = searchHostGauges();
+  for (const gauge of Object.values(g)) gauge.clear();
+  g.up.set(host.up ? 1 : 0);
+  g.restarts.set(host.restarts);
+  const s = host.stats;
+  if (!host.up || !s) return;
+  g.inFlight.set(s.inFlight);
+  g.queued.set(s.queued);
+  g.queueWait.set(s.queueWaitMs.p50 / 1000, { quantile: '0.5' });
+  g.queueWait.set(s.queueWaitMs.p95 / 1000, { quantile: '0.95' });
+  g.cacheBytes.set(s.cache.sizeBytes);
+  g.rss.set(s.memory.rss);
 }
 
 /** Arm the reindex schedule (`indexing.reindexIntervalMs`; 0 = off). */
@@ -406,6 +453,12 @@ interface StateMsg {
   indexReady: boolean;
   directoryPath: string | null;
   indexing: IndexingState;
+  workers: WorkerMemory[];
+  searchHost?: SearchHostState;
+}
+interface MemoryMsg {
+  type: 'csm:memory';
+  memory: WorkerMemory;
 }
 interface RateRequestMsg {
   type: 'csm:rate';
@@ -428,8 +481,11 @@ function sendToWorker(w: import('node:cluster').Worker | undefined, msg: Primary
 function broadcastInvalidate(project: string): void {
   const msg: InvalidateMsg = { type: 'csm:invalidate', project };
   for (const w of Object.values(cluster.workers ?? {})) sendToWorker(w, msg);
+  // The search host moves to the new index first, so the workers' rebuilt
+  // searches read it.
+  const refreshed = searchHost ? searchHost.refresh() : Promise.resolve();
   // One warm-up at a time: a new one starts when the last one has ended.
-  warmQueue = warmQueue.then(() => warmWorkersInTurn(project));
+  warmQueue = warmQueue.then(() => refreshed).then(() => warmWorkersInTurn(project));
 }
 
 let warmQueue: Promise<void> = Promise.resolve();
@@ -467,6 +523,141 @@ async function warmWorkersInTurn(project: string): Promise<void> {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Search host — CODE_SEARCH_SEARCH_HOST=1 in cluster mode: one process runs
+// the workers' LanceDB reads (search-host.ts), so one cache serves them all.
+// ---------------------------------------------------------------------------
+
+/** Waits before restarting an exited search host, by restarts in a row. */
+const SEARCH_HOST_BACKOFF_MS = [1_000, 2_000, 5_000, 10_000];
+/** A host that ran this long before exiting restarts after the first wait again. */
+const SEARCH_HOST_STABLE_MS = 60_000;
+/** How often the primary reads the host's stats for status and metrics. */
+const SEARCH_HOST_STATS_MS = 5_000;
+/** Stats requests in a row a running host may leave unanswered before the
+ *  primary takes it for hung and kills it, to be restarted. */
+const SEARCH_HOST_MISSED_STATS = 3;
+/** Longest wait for the host to move to a new index after a run. */
+const SEARCH_HOST_REFRESH_TIMEOUT_MS = 60_000;
+
+/** The search host's environment: the primary's plus MALLOC_ARENA_MAX=8,
+ *  unless the environment sets MALLOC_ARENA_MAX (then that value wins). With
+ *  glibc's default (up to 8 arenas per core) the host's malloc keeps memory
+ *  freed by LanceDB's many threads: a 200 MB cache host grew to ~5 GB RSS on
+ *  Linux. 8 arenas kept it at ~1.3–1.5 GB at the default's latency; 4 were
+ *  slower (p95 +70–257 ms from 8 concurrent searches). Only the host: the
+ *  primary, the workers and the index child keep the environment as it is. */
+export function searchHostEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  return { ...env, MALLOC_ARENA_MAX: env.MALLOC_ARENA_MAX ?? '8' };
+}
+
+/** The search host's KnowledgeConfig: CODE_SEARCH_SEARCH_HOST_CACHE_MAX_BYTES
+ *  (bytes, parsed as CODE_SEARCH_STORAGE_CACHE_MAX_BYTES is) as its LanceDB
+ *  cache budget in place of the shared one. Unset or not a positive number:
+ *  `config` as it is. The index child and the workers keep the shared budget. */
+export function searchHostConfig(config: KnowledgeConfig, env: NodeJS.ProcessEnv = process.env): KnowledgeConfig {
+  const raw = env.CODE_SEARCH_SEARCH_HOST_CACHE_MAX_BYTES;
+  const max = raw ? parseInt(raw, 10) : NaN;
+  if (!Number.isFinite(max) || max <= 0) return config;
+  const cache = { dir: join(tmpdir(), 'code-search-cache'), ...config.storage?.cache, maxBytes: max, mode: 'ram' as const };
+  return { ...config, storage: { ...config.storage, cache } };
+}
+
+/** The primary's supervisor of the search host (set when it runs one). */
+let searchHost: { state: SearchHostState; refresh(): Promise<void>; stop(sig: NodeJS.Signals): void } | null = null;
+
+/** Primary: fork the search host and keep it running — restarted when it
+ *  exits, after 1, 2, 5, then 10 s while it keeps exiting. Workers reach it at
+ *  `socketPath`; while it is down their searches wait for it (up to 10 s). */
+function superviseSearchHost(socketPath: string): NonNullable<typeof searchHost> {
+  const state: SearchHostState = { up: false, pid: null, restarts: 0, stats: null };
+  let child: ChildProcess | null = null;
+  let stopping = false;
+  let attempt = -1;
+  let seq = 0;
+  let missed = 0;
+  const waiting = new Map<number, (msg: SearchHostToPrimary | null) => void>();
+
+  const start = () => {
+    const startedAt = Date.now();
+    missed = 0;
+    const c = fork(fileURLToPath(new URL('./search-host.js', import.meta.url)), [], {
+      serialization: 'advanced',
+      execArgv: process.execArgv.filter((a) => !a.startsWith('--inspect')),
+      env: searchHostEnv(),
+    });
+    child = c;
+    state.pid = c.pid ?? null;
+    const sendHost = (msg: PrimaryToSearchHost) => { try { c.send(msg); } catch { /* exiting — 'exit' follows */ } };
+    c.on('message', (msg: SearchHostToPrimary) => {
+      if (msg.type === 'ready') sendHost({ type: 'start', socketPath, config: searchHostConfig(resolvedKnowledgeConfig()) });
+      else if (msg.type === 'listening') {
+        state.up = true;
+        log.info(`Search host ${c.pid} serving the workers' searches at ${socketPath}`);
+      } else {
+        waiting.get(msg.id)?.(msg);
+        waiting.delete(msg.id);
+      }
+    });
+    c.on('error', (err) => log.warn(`Search host: ${err.message}`));
+    c.on('exit', (code, signal) => {
+      child = null;
+      state.up = false;
+      state.pid = null;
+      state.stats = null;
+      for (const done of waiting.values()) done(null);
+      waiting.clear();
+      if (stopping) return;
+      attempt = Date.now() - startedAt >= SEARCH_HOST_STABLE_MS ? 0 : attempt + 1;
+      const delay = SEARCH_HOST_BACKOFF_MS[Math.min(attempt, SEARCH_HOST_BACKOFF_MS.length - 1)];
+      log.warn(`Search host ${c.pid} exited (${signal ?? `exit code ${code}`}) — restarting in ${delay / 1000}s; searches wait for it`);
+      setTimeout(() => {
+        if (stopping) return;
+        state.restarts++;
+        start();
+      }, delay);
+    });
+  };
+
+  /** Asks the running host; null if it is down or doesn't answer in time. */
+  const ask = (msg: { type: 'refresh' | 'stats' }, timeoutMs: number): Promise<SearchHostToPrimary | null> =>
+    new Promise((resolveAsk) => {
+      if (!child || !state.up) return resolveAsk(null);
+      const id = ++seq;
+      const timer = setTimeout(() => { waiting.delete(id); resolveAsk(null); }, timeoutMs);
+      waiting.set(id, (reply) => { clearTimeout(timer); resolveAsk(reply); });
+      try { child.send({ ...msg, id }); } catch { waiting.get(id)?.(null); waiting.delete(id); }
+    });
+
+  setInterval(async () => {
+    const c = child;
+    if (!c || !state.up) return;
+    const reply = await ask({ type: 'stats' }, SEARCH_HOST_STATS_MS);
+    if (reply?.type === 'stats') {
+      state.stats = reply.stats;
+      missed = 0;
+    } else if (child === c && state.up && ++missed >= SEARCH_HOST_MISSED_STATS) {
+      // Running but answering nothing (stopped, or its event loop blocked):
+      // its searches would only time out. Killed, it restarts as on any exit.
+      log.warn(`Search host ${c.pid} answered none of the last ${missed} stats requests — killing it; it restarts`);
+      state.up = false;
+      state.stats = null;
+      c.kill('SIGKILL');
+    }
+  }, SEARCH_HOST_STATS_MS).unref();
+
+  start();
+  return {
+    state,
+    // A host that is down opens the latest index when it comes back.
+    refresh: async () => { await ask({ type: 'refresh' }, SEARCH_HOST_REFRESH_TIMEOUT_MS); },
+    stop: (sig) => {
+      stopping = true;
+      try { child?.kill(sig); } catch { /* already gone */ }
+    },
+  };
+}
+
 /** CODE_SEARCH_WORKERS — >1 enables cluster mode (capped at 16). */
 function parseWorkerCount(): number {
   const n = parseInt(process.env.CODE_SEARCH_WORKERS ?? '', 10);
@@ -480,11 +671,24 @@ function runClusterPrimary(ctx: ServerContext, workerCount: number): void {
   log.info(`Cluster primary ${process.pid}: forking ${workerCount} read-only workers (stateless MCP)`);
   let shuttingDown = false;
 
+  // CODE_SEARCH_SEARCH_HOST=1: the host first; only the workers get its
+  // socket (the primary and index runs keep their own LanceDB: the writer).
+  let workerEnv: Record<string, string> | undefined;
+  if (process.env.CODE_SEARCH_SEARCH_HOST === '1') {
+    const socketPath = join(tmpdir(), `csm-search-${process.pid}.sock`);
+    searchHost = superviseSearchHost(socketPath);
+    workerEnv = { CODE_SEARCH_SEARCH_HOST_SOCKET: socketPath };
+  }
+
+  // Each worker's latest memory report, by cluster worker id.
+  const workerMemory = new Map<number, WorkerMemory>();
   const stateMsg = (): StateMsg => ({
     type: 'csm:state',
     indexReady: ctx.indexReady,
     directoryPath: ctx.directoryPath,
     indexing: ctx.indexing,
+    workers: [...workerMemory.values()],
+    ...(searchHost ? { searchHost: searchHost.state } : {}),
   });
   // Mirror the writer's indexing state to the workers that answer /status,
   // /ready and /admin/api/status (polled — progress updates are frequent).
@@ -499,7 +703,11 @@ function runClusterPrimary(ctx: ServerContext, workerCount: number): void {
   cluster.on('online', (worker) => sendToWorker(worker, stateMsg()));
   cluster.on('listening', (worker) => listeningWorkers.add(worker));
 
-  cluster.on('message', (worker, msg: IndexRequestMsg | RateRequestMsg) => {
+  cluster.on('message', (worker, msg: IndexRequestMsg | RateRequestMsg | MemoryMsg) => {
+    if (msg?.type === 'csm:memory') {
+      workerMemory.set(worker.id, msg.memory);
+      return;
+    }
     if (msg?.type === 'csm:rate') {
       sendToWorker(worker, { type: 'csm:rate-result', id: msg.id, ...localRateHit(msg.key, msg.limit) });
       return;
@@ -524,9 +732,10 @@ function runClusterPrimary(ctx: ServerContext, workerCount: number): void {
   });
 
   cluster.on('exit', (worker, code, signal) => {
+    workerMemory.delete(worker.id);
     if (shuttingDown) return;
     log.warn(`Worker ${worker.process.pid} exited (${signal ?? code}) — respawning`);
-    cluster.fork();
+    cluster.fork(workerEnv);
   });
 
   const shutdown = (sig: NodeJS.Signals) => {
@@ -535,12 +744,13 @@ function runClusterPrimary(ctx: ServerContext, workerCount: number): void {
       try { w?.kill(sig); } catch { /* already gone */ }
     }
     try { activeIndexChild?.kill(sig); } catch { /* already gone */ }
+    searchHost?.stop(sig);
     process.exit(0);
   };
   process.on('SIGTERM', () => shutdown('SIGTERM'));
   process.on('SIGINT', () => shutdown('SIGINT'));
 
-  for (let i = 0; i < workerCount; i++) cluster.fork();
+  for (let i = 0; i < workerCount; i++) cluster.fork(workerEnv);
 }
 
 // Worker-side IPC: pending forwarded requests keyed by sequence id.
@@ -607,20 +817,30 @@ function registerWorkerIpc(ctx: ServerContext): void {
     } else if (msg?.type === 'csm:state') {
       ctx.indexing = msg.indexing;
       ctx.directoryPath = msg.directoryPath;
+      ctx.workers = msg.workers;
+      ctx.searchHost = msg.searchHost;
       // Readiness never regresses; the worker may have found the index on disk.
       ctx.indexReady = ctx.indexReady || msg.indexReady;
     }
   });
   // Orphaned worker (primary died) — exit; the container supervisor restarts.
   process.on('disconnect', () => process.exit(0));
+  // This worker's memory, for every worker's status (via the primary).
+  const reportMemory = () => {
+    const { rss, heapUsed, external, arrayBuffers } = process.memoryUsage();
+    const msg: MemoryMsg = { type: 'csm:memory', memory: { pid: process.pid, rss, heapUsed, external, arrayBuffers } };
+    if (process.connected) process.send?.(msg);
+  };
+  reportMemory();
+  setInterval(reportMemory, WORKER_MEMORY_REPORT_MS).unref();
 }
+
+/** How often a worker reports its memory to the primary. */
+const WORKER_MEMORY_REPORT_MS = 5_000;
 
 // Cluster primary: index runs go to a child process (set in startServer).
 let indexInChild = false;
 let activeIndexChild: ChildProcess | null = null;
-// Runs recalibrate the vector index's nprobes afresh until one completes after
-// this server started, so each start measures it again (besides growth).
-let freshCalibrationPending = true;
 
 /** Cluster primary: one index run in a child process (index-child.ts), so its
  *  CPU and memory stay off the primary; progress comes back over IPC. A child
@@ -646,7 +866,7 @@ function indexInChildProcess(
       finish();
     };
     const run: IndexChildRun = {
-      type: 'run', project, dirPath, force: opts.force, config: opts.config, freshCalibration: opts.freshCalibration,
+      type: 'run', project, dirPath, force: opts.force, config: opts.config,
     };
     child.on('message', (msg: IndexChildMessage) => {
       if (msg.type === 'ready') child.send(run);
@@ -706,7 +926,6 @@ async function trackedIndex(
     const stats = await (indexInChild ? indexInChildProcess : indexFromPath)(project, dirPath, {
       force: opts?.force,
       config: resolvedKnowledgeConfig(),
-      freshCalibration: freshCalibrationPending,
       onProgress: (m) => {
         ctx.indexing.message = m;
         progressLog.info(m);
@@ -718,7 +937,6 @@ async function trackedIndex(
       },
     });
 
-    freshCalibrationPending = false;
     // Fresh data on disk → drop the cached retriever so the next query rebuilds
     // against the new index (otherwise the cache would serve pre-reindex results).
     try { await invalidateRetriever(project); } catch { /* non-fatal */ }

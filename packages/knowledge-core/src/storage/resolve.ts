@@ -20,7 +20,8 @@ import { openSystemGraphStore } from '../graph-store.js';
 import { FsBlobStore } from './fs-blob-store.js';
 import { indexedRepoNames, iterateRepoChunks } from '../repo-chunks.js';
 import { MongoBlobStore } from './mongo-blob-store.js';
-import type { StorageBundle, BlobStorePort, GraphStorePort } from './ports.js';
+import { RemoteExecutor, searchHostClient } from '../search-host/client.js';
+import type { StorageBundle, BlobStorePort, GraphStorePort, IvfPqIndexConfig } from './ports.js';
 
 function notYet(concern: string, backend: string): never {
   throw new Error(
@@ -36,6 +37,10 @@ function notYet(concern: string, backend: string): never {
  *   - blobs  → FsBlobStore at getKnowledgeBasePath(project)
  *   - vectors→ LanceVectorStore at <basePath>/lancedb
  *   - graph  → openSystemGraphStore(<basePath>) (sqlite, JSON fallback)
+ *
+ * With CODE_SEARCH_SEARCH_HOST_SOCKET set (a cluster worker of a server
+ * running a search host), `vectors` reads through the host at that socket
+ * (VectorStore.withExecutor + RemoteExecutor) and opens no LanceDB itself.
  */
 export function resolveStorage(project: string, config?: KnowledgeConfig): StorageBundle {
   const storage = config?.storage;
@@ -58,14 +63,8 @@ export function resolveStorage(project: string, config?: KnowledgeConfig): Stora
     notYet('blob', blobBackend); // 's3'
   }
 
-  // 'lancedb' (default) serves BOTH local dirs and s3:// (MinIO/S3, Topology B).
-  // Only 'mongo' vectors are unimplemented.
-  const vectorBackend = storage?.vector?.backend ?? 'lancedb';
-  if (vectorBackend === 'mongo') notYet('vector', 'mongo');
-  const lancedb = storage?.vector?.lancedb;
-  const vectorUri = lancedb?.uri ?? join(basePath, 'lancedb');
-  const vectorStorageOptions = lanceStorageOptions(lancedb?.s3);
-  const vectorCache = lanceCacheBudget(storage?.cache);
+  const vector = resolveVectorTarget(project, config);
+  const hostSocket = process.env.CODE_SEARCH_SEARCH_HOST_SOCKET;
 
   const graphBackend = storage?.graph?.backend ?? 'sqlite';
   if (graphBackend !== 'sqlite') notYet('graph', graphBackend);
@@ -73,7 +72,9 @@ export function resolveStorage(project: string, config?: KnowledgeConfig): Stora
   return {
     basePath,
     blobs,
-    vectors: new VectorStore(vectorUri, vectorStorageOptions, vectorCache, lancedb?.index),
+    vectors: hostSocket
+      ? VectorStore.withExecutor(new RemoteExecutor(searchHostClient(hostSocket), project), vector.indexConfig)
+      : new VectorStore(vector.uri, vector.storageOptions, vector.cacheBudget, vector.indexConfig),
     graph: async () => {
       if (blobs instanceof FsBlobStore) return openSystemGraphStore(basePath);
       // Non-fs backend: the sqlite system graph is a blob artifact — pull it to
@@ -88,6 +89,29 @@ export function resolveStorage(project: string, config?: KnowledgeConfig): Stora
       await blobs.getBytes('system_graph.sqlite', { toFile: join(cacheDir, 'system_graph.sqlite') });
       return openSystemGraphStore(cacheDir);
     },
+  };
+}
+
+/** Where a project's LanceDB table lives and how to open it: what
+ *  resolveStorage gives its VectorStore, and the search host its tables. */
+export function resolveVectorTarget(project: string, config?: KnowledgeConfig): {
+  uri: string;
+  storageOptions?: Record<string, string>;
+  cacheBudget?: { indexCacheBytes: number; metadataCacheBytes: number };
+  indexConfig?: IvfPqIndexConfig;
+} {
+  const storage = config?.storage;
+  const basePath = storage?.blob?.basePath ?? getKnowledgeBasePath(project);
+  // 'lancedb' (default) serves BOTH local dirs and s3:// (MinIO/S3, Topology B).
+  // Only 'mongo' vectors are unimplemented.
+  const vectorBackend = storage?.vector?.backend ?? 'lancedb';
+  if (vectorBackend === 'mongo') notYet('vector', 'mongo');
+  const lancedb = storage?.vector?.lancedb;
+  return {
+    uri: lancedb?.uri ?? join(basePath, 'lancedb'),
+    storageOptions: lanceStorageOptions(lancedb?.s3),
+    cacheBudget: lanceCacheBudget(storage?.cache),
+    indexConfig: lancedb?.index,
   };
 }
 

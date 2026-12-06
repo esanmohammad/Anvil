@@ -144,6 +144,66 @@ store, hybrid retrieval, project graph, structural hashing, repo profiling.
   (`ILIKE` scan until a writer has built it). Columns added
   after a table was created are backfilled in SQL by the next writer
   (`ensureColumns`) — no re-embed.
+- Query executor seam (`src/table-executor.ts`) — the search read methods
+  (`vectorSearch`, `fullTextSearch`, `searchByEntityName` /
+  `searchByEntitySubstring`, `phraseSearch`, `getByIds`,
+  `getChunksByEntity`, `getChunksByFile`, `getStats` / `hasData`) build a
+  `QuerySpec` (`vector` / `fts` / `match` / `phrase` / `scan`, every one
+  with explicit `select` columns, never `vector`) and run it on a
+  `TableExecutor` (`run` → rows as `.toArray()` gives them, `runArrow` →
+  Arrow IPC stream bytes, `listIndices`, `countRows`). `buildQuery(table,
+  spec)` is the only place a spec becomes a LanceDB query; `LocalExecutor`
+  runs it on the store's own table. Filters, the two-query FTS merge,
+  batching, ranking and row → chunk mapping stay in `VectorStore`; write-path
+  methods and the writer-only reads (`getChunkIds`, `getFileRowHashes`,
+  `getVectorsByContentHash`, `vectorSearchExactIds`) use the table directly.
+  `VectorStore.withExecutor(executor, indexConfig?)` is a read-only store on
+  any executor that opens no LanceDB connection: `init()` does nothing and
+  write-path methods throw (`indexConfig` sets nprobes / refineFactor as for
+  a store opened with a path). Wire codecs: `encodeQuerySpec` / `decodeQuerySpec` (spec
+  JSON + the query vector as Float32 bytes) and `arrowToIPC` /
+  `rowsFromIPC`, which use LanceDB's own CommonJS `apache-arrow` (the ESM
+  build's IPC writer writes nothing for LanceDB's tables).
+- Search host (`src/search-host/`) — one process runs the LanceDB reads
+  of other processes, so one Session cache serves them all (code-search-mcp
+  runs it for its cluster workers behind `CODE_SEARCH_SEARCH_HOST=1`).
+  `protocol.ts`: frames `u32 frameLen | u32 headerLen | header JSON | body`
+  (big-endian, `MAX_FRAME_BYTES` 64 MB) on a Unix socket; requests
+  `{id, op: run|listIndices|countRows|stats, project, spec}` with the query
+  vector as the body, replies `{id, ok, error?, retryable?, result?,
+  noTable?}` with Arrow IPC bytes for `run`; `FrameDecoder` handles split
+  and coalesced reads and throws `FrameError` on an oversized or malformed
+  frame. `server.ts:startSearchHost({socketPath, config, maxQueries=32,
+  maxVectorQueries=8, pollMs=30 s})`: unlinks a stale socket file, listens
+  with mode 0600, opens each project's table on first use through
+  `resolveVectorTarget` on connections sharing one Session (the budget's
+  `sharedSession`, else one `Session.default()`), lazy consistency. A table
+  moves to the writer's latest version only when `indexFingerprint` (the
+  `index_generation` blob) changes, checked every `pollMs`, or on
+  `refresh(project?)` — it reopens the table on its connection rather than
+  `checkoutLatest()`, which only moves forward and never sees a table the
+  writer re-created (corrupt-store heal); queries already running keep
+  their snapshot. Queries beyond the limits wait (vector slot first, then a
+  general one) and the wait is measured; `stats()` → memory,
+  `mallocArenaMax` (this process's `MALLOC_ARENA_MAX`, null when unset),
+  cache bytes/items and budget (`maxBytes`, from `config.storage.cache`
+  via `lanceCacheBudget`; null = LanceDB's defaults), in flight, queued,
+  queue wait and query time p50/p95/max (last 1000 queries), table
+  versions. No table yet → `noTable` (no rows,
+  `getStats()` null, as a store with no table). An oversized or malformed
+  frame gets an id-0 error reply and the connection is closed.
+  `client.ts`: `SearchHostClient` — one persistent connection per process
+  (`searchHostClient(path)`), multiplexed by id, 30 s reply timeout; a
+  request whose connection dropped (or a `retryable` reply) is retried once
+  after reconnecting; connecting waits up to 10 s with backoff, then
+  `SearchUnavailableError` ("search temporarily unavailable"), as does a
+  reply timeout. `VectorStore`'s reads rethrow it (their catch-all `[]`
+  is for LanceDB errors only), and `hasIndex` doesn't cache it. No local
+  fallback. `RemoteExecutor(client, project)` is the `TableExecutor` on
+  the host. `resolveStorage` builds `vectors` as
+  `VectorStore.withExecutor(RemoteExecutor, indexConfig)` whenever
+  `CODE_SEARCH_SEARCH_HOST_SOCKET` is set (only code-search-mcp's cluster
+  workers get it; a writer must never have it).
 - `maintainVectorIndex` / `planVectorIndex` / `readVectorIndexHealth`
   (`src/vector-index-maintenance.ts`) — write-path vector-index lifecycle:
   build at `minRows`, retrain once rows written since the last training
@@ -151,12 +211,13 @@ store, hybrid retrieval, project graph, structural hashing, repo profiling.
   disables), on an index-type config change, or once for an index with no
   training record; then `optimize()` — skipped on a run that wrote, deleted
   and trained nothing and left no row unindexed, since it rewrites every
-  index (several GB at 1M rows); it prunes dataset versions older than
+  index (several GB at 1M rows); a run that wrote rows can't defer it, as
+  phrase search sees only indexed rows (LanceDB 0.27.2,
+  `unindexed-reads.test.ts`) and BM25 scans the unindexed ones (~7 ms a
+  query per 1k rows); it prunes dataset versions older than
   `CODE_SEARCH_LANCE_RETENTION_HOURS` (default 1). It calibrates `nprobes`
   afresh after a (re)training, when the method or probe-query set changed
-  (`calibrationKey`), or for an index never calibrated; again on the first
-  run after a server start (`freshCalibration`) — afresh with real queries,
-  else never below the current count; and once rows written since the last
+  (`calibrationKey`), or for an index never calibrated; and once rows written since the last
   calibration reach 10% of the table (new rows go to the existing
   partitions, so rows unlike the training data need more probes long before
   a retrain), never below the current count, as sampled probes come mostly

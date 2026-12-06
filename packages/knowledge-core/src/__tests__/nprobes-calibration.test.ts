@@ -236,7 +236,7 @@ describe('nprobes calibration', () => {
     });
   });
 
-  it('a server start recalibrates (afresh on real queries, never lower on sampled ones); new probe queries afresh', async (t) => {
+  it('only a change recalibrates: new probe queries afresh; nothing changed, nothing due', async (t) => {
     seed = 505;
     await withIndexedStore(t, async (storage) => {
       const v = storage.vectors;
@@ -251,23 +251,14 @@ describe('nprobes calibration', () => {
 
       await maintainVectorIndex(v, storage.blobs, { ...opts, rowsWritten: 0, probes: probesOf(inData) });
       assert.equal(calls, 1, 'nothing due');
-      const sampledStart = await maintainVectorIndex(v, storage.blobs, { ...opts, rowsWritten: 0, probes: probesOf(inData), freshCalibration: true });
-      assert.equal(calls, 2, 'a server start recalibrates');
-      assert.equal(sampledStart?.nprobes, first?.nprobes, 'sampled probes: never below the earlier count');
 
       const real = calibrationKey({ realQueriesHash: 'abc123' });
       const switched = await maintainVectorIndex(v, storage.blobs, { ...opts, rowsWritten: 0, probes: probesOf(inData), calibrationKey: real });
-      assert.equal(calls, 3, 'new probe queries recalibrate');
+      assert.equal(calls, 2, 'new probe queries recalibrate');
       assert.equal(switched?.calibrationKey, real);
       assert.equal(switched?.nprobes, alone.nprobes, 'afresh: the earlier count is no floor');
       await maintainVectorIndex(v, storage.blobs, { ...opts, rowsWritten: 0, probes: probesOf(farQ), calibrationKey: real });
-      assert.equal(calls, 3, 'same probe queries, no growth: nothing due');
-
-      const up = await maintainVectorIndex(v, storage.blobs, { ...opts, rowsWritten: 0, probes: probesOf(farQ), calibrationKey: real, freshCalibration: true });
-      assert.equal(up?.nprobes, first?.nprobes);
-      const down = await maintainVectorIndex(v, storage.blobs, { ...opts, rowsWritten: 0, probes: probesOf(inData), calibrationKey: real, freshCalibration: true });
-      assert.equal(calls, 5);
-      assert.equal(down?.nprobes, alone.nprobes, 'real queries: a server start measures afresh');
+      assert.equal(calls, 2, 'same probe queries, no growth: nothing due');
     });
   });
 

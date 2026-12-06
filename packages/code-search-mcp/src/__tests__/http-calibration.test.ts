@@ -1,9 +1,9 @@
 /**
  * nprobes calibration across server starts (cluster mode, so through the index
- * child process): the first index run after the server starts recalibrates
- * the vector index afresh; later runs recalibrate only when due (growth, a
- * training, new probe queries). A config file sets a small IVF_PQ index so
- * the writer trains and calibrates on a 300-chunk workspace.
+ * child process): the first build calibrates; after that, runs recalibrate
+ * only when something changed (growth, a training, new probe queries), and a
+ * server start on its own is not a change. A config file sets a small IVF_PQ
+ * index so the writer trains and calibrates on a 300-chunk workspace.
  */
 
 import { describe, it, before, after } from 'node:test';
@@ -41,7 +41,7 @@ after(async () => {
 });
 
 describe('nprobes calibration and server starts', () => {
-  it('the first index run after each server start recalibrates; later runs only when due', async () => {
+  it('calibrates at the first build; a server start with nothing changed does not recalibrate', async () => {
     const env = baseEnv({
       home: join(root, 'home'),
       dataDir: join(root, 'data'),
@@ -82,9 +82,7 @@ describe('nprobes calibration and server starts', () => {
     try {
       await index(p);
       await index(p);
-      const runs = calibrations(p);
-      assert.equal(runs.length, 1, p.stderr());
-      assert.match(runs[0], /recalibrated at server start/);
+      assert.deepEqual(calibrations(p), [], p.stderr());
     } finally {
       await stop(p);
     }

@@ -24,15 +24,24 @@ describe('traceMemory', () => {
   });
 
   it('the peak covers memory held during the step', async () => {
+    // RSS is stubbed: real allocations are unreliable under a loaded suite
+    // (macOS compresses untouched-pattern pages out of RSS).
     const lines: string[] = [];
-    let held: Buffer | null = null;
-    await traceMemory('step', (m) => lines.push(m), async () => {
-      held = Buffer.alloc(512 * 1024 ** 2, 1); // 0.5 GB, touched so it is resident
-      await new Promise((r) => setTimeout(r, 1_200));
-      held = null;
-    });
-    const [, before, peak] = /rss (\d+\.\d) → \d+\.\d GB, peak (\d+\.\d) GB/.exec(lines[0])!;
-    assert.ok(Number(peak) >= Number(before) + 0.4, lines[0]);
-    void held;
+    const GB = 1024 ** 3;
+    const real = process.memoryUsage.rss;
+    let rss = GB;
+    let sampledHigh = false;
+    process.memoryUsage.rss = () => { if (rss > GB) sampledHigh = true; return rss; };
+    try {
+      await traceMemory('step', (m) => lines.push(m), async () => {
+        rss = 1.5 * GB;
+        sampledHigh = false;
+        for (let i = 0; i < 100 && !sampledHigh; i++) await new Promise((r) => setTimeout(r, 50)); // held until the sampler sees it (≤ 5 s)
+        rss = GB;
+      });
+    } finally {
+      process.memoryUsage.rss = real;
+    }
+    assert.match(lines[0], /rss 1\.0 → 1\.0 GB, peak 1\.5 GB$/);
   });
 });

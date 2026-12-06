@@ -177,3 +177,17 @@ export const metrics = {
   vectorIndexGrowthRatio: registry.register(new Gauge('code_search_vector_index_growth_ratio', 'Rows written since the vector index was last trained / rows it was trained on, by project (retrains at CODE_SEARCH_VECTOR_RETRAIN_RATIO).')),
   errors: registry.register(new Counter('code_search_errors_total', 'Errors by kind.')),
 };
+
+/** The search host's gauges (CODE_SEARCH_SEARCH_HOST=1), registered on first
+ *  use so a server without a host renders none of them. */
+export function searchHostGauges() {
+  return {
+    up: registry.register(new Gauge('code_search_search_host_up', 'Whether the search host is serving (1) or down/restarting (0).')),
+    restarts: registry.register(new Gauge('code_search_search_host_restarts', 'Times the search host was restarted since the server started.')),
+    inFlight: registry.register(new Gauge('code_search_search_host_in_flight', 'Queries the search host is running.')),
+    queued: registry.register(new Gauge('code_search_search_host_queued', 'Queries waiting for a search host slot.')),
+    queueWait: registry.register(new Gauge('code_search_search_host_queue_wait_seconds', 'Search host queue wait over its last 1000 queries, by quantile.')),
+    cacheBytes: registry.register(new Gauge('code_search_search_host_cache_bytes', 'Bytes in the search host\'s LanceDB cache.')),
+    rss: registry.register(new Gauge('code_search_search_host_rss_bytes', 'Search host resident memory.')),
+  };
+}
