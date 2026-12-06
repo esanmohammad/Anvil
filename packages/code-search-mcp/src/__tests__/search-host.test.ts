@@ -4,7 +4,8 @@
  * through it, index runs still write locally, the host moves to each new
  * index, status and metrics show it, and a host killed during a search is
  * restarted while the search waits for it and succeeds. The host alone gets
- * MALLOC_ARENA_MAX=4; the primary, the workers and the index child don't.
+ * MALLOC_ARENA_MAX=4 and CODE_SEARCH_SEARCH_HOST_CACHE_MAX_BYTES as its cache
+ * budget; the primary, the workers and the index child keep theirs.
  */
 
 import { describe, it, before, after } from 'node:test';
@@ -69,7 +70,10 @@ before(async () => {
     home: join(root, 'home'),
     dataDir: join(root, 'data'),
     embedderUrl: embedder.url,
-    extra: { CODE_SEARCH_WORKERS: '2', CODE_SEARCH_SEARCH_HOST: '1' },
+    extra: {
+      CODE_SEARCH_WORKERS: '2', CODE_SEARCH_SEARCH_HOST: '1',
+      CODE_SEARCH_STORAGE_CACHE_MAX_BYTES: '33554432', CODE_SEARCH_SEARCH_HOST_CACHE_MAX_BYTES: '67108864',
+    },
   });
   delete env.MALLOC_ARENA_MAX; // the host's default applies
   p = spawnProc(BIN.mcp, ['--serve', '--port', '47408'], env);
@@ -123,6 +127,7 @@ describe('search host (cluster)', () => {
     assert.equal(st.pid, s.searchHost.pid);
     assert.ok(st.memory.rss > 0);
     assert.ok(st.cache.sizeBytes > 0, 'the LanceDB cache holds something after searches');
+    assert.equal(st.cache.maxBytes, 67108864, 'CODE_SEARCH_SEARCH_HOST_CACHE_MAX_BYTES, not the shared 32 MiB');
     assert.equal(st.mallocArenaMax, '4');
     assert.deepEqual(st.limits, { queries: 32, vectorQueries: 8 });
     assert.equal(st.tables[0].project, 'default');

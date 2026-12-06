@@ -547,6 +547,18 @@ export function searchHostEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.Proc
   return { ...env, MALLOC_ARENA_MAX: env.MALLOC_ARENA_MAX ?? '4' };
 }
 
+/** The search host's KnowledgeConfig: CODE_SEARCH_SEARCH_HOST_CACHE_MAX_BYTES
+ *  (bytes, parsed as CODE_SEARCH_STORAGE_CACHE_MAX_BYTES is) as its LanceDB
+ *  cache budget in place of the shared one. Unset or not a positive number:
+ *  `config` as it is. The index child and the workers keep the shared budget. */
+export function searchHostConfig(config: KnowledgeConfig, env: NodeJS.ProcessEnv = process.env): KnowledgeConfig {
+  const raw = env.CODE_SEARCH_SEARCH_HOST_CACHE_MAX_BYTES;
+  const max = raw ? parseInt(raw, 10) : NaN;
+  if (!Number.isFinite(max) || max <= 0) return config;
+  const cache = { dir: join(tmpdir(), 'code-search-cache'), ...config.storage?.cache, maxBytes: max, mode: 'ram' as const };
+  return { ...config, storage: { ...config.storage, cache } };
+}
+
 /** The primary's supervisor of the search host (set when it runs one). */
 let searchHost: { state: SearchHostState; refresh(): Promise<void>; stop(sig: NodeJS.Signals): void } | null = null;
 
@@ -572,7 +584,7 @@ function superviseSearchHost(socketPath: string): NonNullable<typeof searchHost>
     state.pid = c.pid ?? null;
     const sendHost = (msg: PrimaryToSearchHost) => { try { c.send(msg); } catch { /* exiting — 'exit' follows */ } };
     c.on('message', (msg: SearchHostToPrimary) => {
-      if (msg.type === 'ready') sendHost({ type: 'start', socketPath, config: resolvedKnowledgeConfig() });
+      if (msg.type === 'ready') sendHost({ type: 'start', socketPath, config: searchHostConfig(resolvedKnowledgeConfig()) });
       else if (msg.type === 'listening') {
         state.up = true;
         log.info(`Search host ${c.pid} serving the workers' searches at ${socketPath}`);
