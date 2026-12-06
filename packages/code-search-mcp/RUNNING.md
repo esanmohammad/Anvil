@@ -263,7 +263,9 @@ one cache (its size is set below), one copy of the native memory, and at
 most 32 queries at once (8 of them vector queries; more wait in a queue), so
 memory stays bounded under load and more RAM is left to the operating system's file cache. Index runs still write in
 their own process. After each run the host moves to the new index before the
-workers swap in their new search; it never serves a half-written run. If the
+workers swap in their new search. As the workers do without the host, it also
+follows the index generation a run bumps before it writes the run's vectors
+(checked every 30 s), so during a run it can serve part of them. If the
 host dies (killed for memory, say) the primary restarts it within 1–10 s
 (a host that hangs, answering no status request for about 15 s, is killed
 and restarted the same way);

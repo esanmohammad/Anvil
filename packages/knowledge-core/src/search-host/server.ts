@@ -9,8 +9,10 @@
  * as a VectorStore, on connections that share one Session. Consistency is
  * lazy (no readConsistencyInterval): a table moves to the writer's latest
  * version only when the project's index generation changes (polled) or on
- * `refresh()`, so readers never see a run's half-written states. Queries
- * already running finish on the snapshot they started on.
+ * `refresh()`, not at each write. An index run bumps the generation before it
+ * writes its vectors too, so a poll during the run can move to a version
+ * with part of them, as a worker's retriever check does without the host.
+ * Queries already running finish on the snapshot they started on.
  */
 
 import { createServer, type Server, type Socket } from 'node:net';
