@@ -227,6 +227,9 @@ function edgeLine(e: GraphEdge, fileLevel: Set<string>): string {
   return `- \`${e.source}\` ${arrow} \`${e.target}\` (${e.type ?? 'edge'})${e.evidence ? ` — ${e.evidence}` : ''}${fileLevel.has(e.target) ? ' [file-level]' : ''}`;
 }
 
+/** Vector-store file lookups indexedSources runs at once. */
+const SOURCE_LOOKUPS_AT_ONCE = 8;
+
 /** Indexed source of `files` in `repo` (their chunks' content), per file: the
  *  vector store first, else the repo's chunk file for files it has nothing
  *  for (not embedded yet). */
@@ -235,10 +238,13 @@ async function indexedSources(project: string, repo: string, files: string[]): P
   const parts = new Map<string, string[]>();
   try {
     const vs = (await getRetriever(project, cfg)).vectorStore;
-    await Promise.all(files.map(async (f) => {
-      const chunks = await vs.getChunksByFile(repo, f);
-      if (chunks.length > 0) parts.set(f, chunks.map((c) => c.content));
-    }));
+    // A few files at a time: a repo can have thousands, and with the search
+    // host on each lookup queues on the host with every worker's searches.
+    for (let i = 0; i < files.length; i += SOURCE_LOOKUPS_AT_ONCE) {
+      const batch = files.slice(i, i + SOURCE_LOOKUPS_AT_ONCE);
+      const found = await Promise.all(batch.map((f) => vs.getChunksByFile(repo, f)));
+      batch.forEach((f, j) => { if (found[j].length > 0) parts.set(f, found[j].map((c) => c.content)); });
+    }
   } catch { /* vector store unavailable — the repo's chunk file below */ }
   const missing = new Set(files.filter((f) => !parts.has(f)));
   if (missing.size > 0) {

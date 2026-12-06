@@ -4,10 +4,12 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { execSync } from 'node:child_process';
+import { VectorStore, invalidateRetriever } from '@esankhan3/anvil-knowledge-core';
 
 import { handleGraphTool } from '../tools/graph.js';
 import { handleSearchTool } from '../tools/search.js';
 import type { ServerContext } from '../server.js';
+import { resetServerConfig } from '../core/env-config.js';
 
 const PROJECT = 'demo';
 let tmp = '';
@@ -134,6 +136,46 @@ describe('find_dead_code', () => {
     const t = text(r);
     assert.match(t, /deadFn/);            // only a `contains` edge → still dead
     assert.doesNotMatch(t, /\busedFn\b/); // has a real caller
+  });
+
+  it('looks up at most 8 candidate files in the vector store at once', async () => {
+    // With the search host on, each lookup is a host query, queued with
+    // every worker's searches; a repo can have thousands of candidate files.
+    const files = Array.from({ length: 40 }, (_, i) => `f${i}.ts`);
+    writeFileSync(join(tmp, PROJECT, 'app', 'graph.json'), JSON.stringify({
+      nodes: files.map((file, i) => ({ id: `app::${file}::fn${i}`, label: `fn${i}`, type: 'function', file })),
+      links: [],
+    }));
+    // An embedder config, so the tool gets a retriever and its vector store
+    // (no request reaches the embedder).
+    const embedderEnv = {
+      CODE_SEARCH_EMBEDDING_PROVIDER: 'custom', CODE_SEARCH_EMBEDDING_BASE_URL: 'http://127.0.0.1:9',
+      CODE_SEARCH_EMBEDDING_MODEL: 'fake', CODE_SEARCH_EMBEDDING_DIMENSIONS: '4',
+    };
+    const envBefore = Object.fromEntries(Object.keys(embedderEnv).map((k) => [k, process.env[k]]));
+    Object.assign(process.env, embedderEnv);
+    resetServerConfig();
+    const lookUp = VectorStore.prototype.getChunksByFile;
+    const asked: string[] = [];
+    let inFlight = 0;
+    let most = 0;
+    VectorStore.prototype.getChunksByFile = async (_repo: string, file: string) => {
+      asked.push(file);
+      most = Math.max(most, ++inFlight);
+      await new Promise((r) => setTimeout(r, 5));
+      inFlight--;
+      return [];
+    };
+    try {
+      assert.match(text(await handleGraphTool('find_dead_code', { repo: 'app' }, ctx())), /40 zero-caller entities/);
+      assert.deepEqual(asked.sort(), [...files].sort());
+      assert.ok(most <= 8, `${most} lookups at once`);
+    } finally {
+      VectorStore.prototype.getChunksByFile = lookUp;
+      for (const [k, v] of Object.entries(envBefore)) if (v === undefined) delete process.env[k]; else process.env[k] = v;
+      resetServerConfig();
+      await invalidateRetriever(PROJECT);
+    }
   });
 });
 

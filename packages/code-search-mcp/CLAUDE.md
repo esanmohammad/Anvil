@@ -367,8 +367,9 @@ Tests at `src/__tests__/`:
 - `daemon-rpc.test.ts` — P4 UDS JSON-RPC roundtrip (skipped on win32).
 - `daemon-rpc-protocol.test.ts` — own-property dispatch, notifications,
   batch, socket ownership on stop.
-- `graph-tools.test.ts` — `trace_path`, `find_callers`, `find_dead_code`,
-  `get_architecture`, `get_code_snippet` over the JSON system graph.
+- `graph-tools.test.ts` — `trace_path`, `find_callers`, `find_dead_code`
+  (its vector-store file lookups 8 at a time), `get_architecture`,
+  `get_code_snippet` over the JSON system graph.
 - `graph-tools-store.test.ts` — graph tools over the SQLite system graph:
   evidence, workspace edges, symmetric / multi-hop / file-level impact,
   symbol resolution, relations, `search_graph` regex, `get_repo_graph`
