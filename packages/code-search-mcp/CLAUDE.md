@@ -138,8 +138,9 @@ The two dynamic URIs are advertised by `registerResourceTemplates()` on
   default) — the primary forks `src/search-host.ts` before the workers
   (knowledge-core `startSearchHost` on
   `<tmpdir>/csm-search-<primaryPid>.sock`), restarts it when it exits (1,
-  2, 5, then 10 s; 1 s again after a minute up) and kills it after the
-  workers. Only the workers get `CODE_SEARCH_SEARCH_HOST_SOCKET` (via
+  2, 5, then 10 s; 1 s again after a minute up; SIGKILLs it, to restart,
+  when it answers none of 3 `stats` requests in a row) and kills it after
+  the workers. Only the workers get `CODE_SEARCH_SEARCH_HOST_SOCKET` (via
   `cluster.fork` env), so their `VectorStore`s read through the host and
   open no LanceDB; the primary and index children never get it (writer
   stays local). After each successful run the primary asks the host to
@@ -395,7 +396,8 @@ Tests at `src/__tests__/`:
   `daemon-runtime.test.ts`, `cluster-status.test.ts` (worker memory; no
   host without the flag), `search-host.test.ts` (cluster with the search
   host: tools through it, status/metrics, refresh after a run, a killed
-  host restarted while a search waits, the host's own cache budget and
+  host restarted while a search waits, a stopped (hung) host killed and
+  restarted while a search waits, the host's own cache budget and
   `MALLOC_ARENA_MAX=4` on the host alone).
 - `search-host-config.test.ts` — `searchHostEnv` / `searchHostConfig`
   (the env and config only the host gets; the shared ones untouched).

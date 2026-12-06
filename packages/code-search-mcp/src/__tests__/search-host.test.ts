@@ -187,4 +187,19 @@ describe('search host (cluster)', () => {
     const metrics = await (await fetch(`${BASE}/metrics`)).text();
     assert.match(metrics, /^code_search_search_host_restarts 1$/m);
   });
+
+  it('restarts a host that stops answering without exiting; a search waiting on it succeeds', async () => {
+    const before = (await status()).searchHost;
+    process.kill(before.pid, 'SIGSTOP'); // alive but answering nothing: a hung host
+    try {
+      assert.match(await call('search_exact', { query: 'chargeOrder' }), /chargeOrder/);
+      await waitFor(async () => {
+        const s = (await status()).searchHost;
+        return s.up && s.restarts === before.restarts + 1 && s.pid !== before.pid;
+      }, 20_000, `the restarted host in status\n${p.stderr()}`);
+      assert.match(p.stderr(), new RegExp(`Search host ${before.pid} answered none of the last 3 stats requests`));
+    } finally {
+      try { process.kill(before.pid, 'SIGKILL'); } catch { /* the primary killed it */ }
+    }
+  });
 });

@@ -216,7 +216,9 @@ instead of one cache (plus its native memory) per worker:
   `refresh` or a changed `index_generation` (30 s poll); at most 32 queries
   run at once, 8 of them vector queries, the rest queue.
 - Restarted when it exits, after 1, 2, 5, then 10 s while it keeps exiting
-  (1 s again once it ran a minute). Killed after the workers on
+  (1 s again once it ran a minute). A host that answers none of 3 `stats`
+  requests in a row (5 s each) is taken for hung and killed (SIGKILL), so
+  it restarts the same way. Killed after the workers on
   SIGTERM/SIGINT; it closes its socket on SIGTERM and when the primary goes
   away.
 - Only the workers get `CODE_SEARCH_SEARCH_HOST_SOCKET` (`cluster.fork`

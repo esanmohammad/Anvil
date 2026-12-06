@@ -534,6 +534,9 @@ const SEARCH_HOST_BACKOFF_MS = [1_000, 2_000, 5_000, 10_000];
 const SEARCH_HOST_STABLE_MS = 60_000;
 /** How often the primary reads the host's stats for status and metrics. */
 const SEARCH_HOST_STATS_MS = 5_000;
+/** Stats requests in a row a running host may leave unanswered before the
+ *  primary takes it for hung and kills it, to be restarted. */
+const SEARCH_HOST_MISSED_STATS = 3;
 /** Longest wait for the host to move to a new index after a run. */
 const SEARCH_HOST_REFRESH_TIMEOUT_MS = 60_000;
 
@@ -571,10 +574,12 @@ function superviseSearchHost(socketPath: string): NonNullable<typeof searchHost>
   let stopping = false;
   let attempt = -1;
   let seq = 0;
+  let missed = 0;
   const waiting = new Map<number, (msg: SearchHostToPrimary | null) => void>();
 
   const start = () => {
     const startedAt = Date.now();
+    missed = 0;
     const c = fork(fileURLToPath(new URL('./search-host.js', import.meta.url)), [], {
       serialization: 'advanced',
       execArgv: process.execArgv.filter((a) => !a.startsWith('--inspect')),
@@ -624,8 +629,20 @@ function superviseSearchHost(socketPath: string): NonNullable<typeof searchHost>
     });
 
   setInterval(async () => {
+    const c = child;
+    if (!c || !state.up) return;
     const reply = await ask({ type: 'stats' }, SEARCH_HOST_STATS_MS);
-    if (reply?.type === 'stats') state.stats = reply.stats;
+    if (reply?.type === 'stats') {
+      state.stats = reply.stats;
+      missed = 0;
+    } else if (child === c && state.up && ++missed >= SEARCH_HOST_MISSED_STATS) {
+      // Running but answering nothing (stopped, or its event loop blocked):
+      // its searches would only time out. Killed, it restarts as on any exit.
+      log.warn(`Search host ${c.pid} answered none of the last ${missed} stats requests — killing it; it restarts`);
+      state.up = false;
+      state.stats = null;
+      c.kill('SIGKILL');
+    }
   }, SEARCH_HOST_STATS_MS).unref();
 
   start();

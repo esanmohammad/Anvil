@@ -264,7 +264,9 @@ most 32 queries at once (8 of them vector queries; more wait in a queue), so
 memory stays bounded under load and more RAM is left to the operating system's file cache. Index runs still write in
 their own process. After each run the host moves to the new index before the
 workers swap in their new search; it never serves a half-written run. If the
-host dies (killed for memory, say) the primary restarts it within 1–10 s;
+host dies (killed for memory, say) the primary restarts it within 1–10 s
+(a host that hangs, answering no status request for about 15 s, is killed
+and restarted the same way);
 searches wait for it up to 10 s and are retried once, then fail with `search
 temporarily unavailable` (workers never fall back to opening the index
 themselves, which would multiply memory just when it ran out). Status and
