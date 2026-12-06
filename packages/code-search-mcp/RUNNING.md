@@ -281,13 +281,13 @@ memory, cache size, queries in flight and queued, queue wait) and the
 | `CODE_SEARCH_SEARCH_HOST` | off | `1` runs the search host (cluster mode only) |
 | `CODE_SEARCH_SEARCH_HOST_CACHE_MAX_BYTES` | `CODE_SEARCH_STORAGE_CACHE_MAX_BYTES` | The host's LanceDB cache, in bytes. Index runs keep `CODE_SEARCH_STORAGE_CACHE_MAX_BYTES`. `searchHost.stats.cache.maxBytes` in `/admin/api/status` shows the size in use. |
 
-The host starts with `MALLOC_ARENA_MAX=4` (glibc's malloc arenas, Linux);
+The host starts with `MALLOC_ARENA_MAX=8` (glibc's malloc arenas, Linux);
 the primary, the workers and the index runs keep the environment as it is.
-Setting `MALLOC_ARENA_MAX` in the environment replaces the 4, for every
+Setting `MALLOC_ARENA_MAX` in the environment replaces the 8, for every
 process of the server, the index runs included.
 `searchHost.stats.mallocArenaMax` shows the value in use. In the load
-test below, 4 arenas cut the host's memory by about 60% and lowered its
-throughput by about 30%.
+test below, 8 arenas cut the host's memory by about 55% at the latency of
+glibc's default arenas.
 
 Recommended on a 31 GB VM with `CODE_SEARCH_WORKERS=4` (one 4 GiB cache
 instead of four of 2 GiB; index runs keep 2 GiB):
@@ -317,15 +317,15 @@ without it.
 | Host off | 4 | 84–94 / 111–125 / 157–197 / 345–392 / 622–810 | 55–72 | 5,700–6,800 |
 | Host on, default arenas | 4 | 73–84 / 100–133 / 152–191 / 337–392 / 637–776 | 47–61 | 3,500–4,300 |
 | Host on, 2× host cache | 1 | 69 / 94 / 161 / 343 / 994 | 44–58 | 3,500–3,800 |
-| Host on, `MALLOC_ARENA_MAX=4` (as shipped) | 2 | 58–68 / 107–118 / 227–230 / 430–469 / 881–887 | 40–43 | 1,500–1,800 |
-| Host on, `MALLOC_ARENA_MAX=8` | 2 | 53–63 / 89–121 / 173–183 / 349–357 / 722–908 | 46–55 | 1,600–1,900 |
+| Host on, `MALLOC_ARENA_MAX=4` | 4 | 53–68 / 107–129 / 227–260 / 430–587 / 881–1,107 | 35–43 | 1,500–1,900 |
+| Host on, `MALLOC_ARENA_MAX=8` (as shipped) | 2 | 53–63 / 89–121 / 173–183 / 349–357 / 722–908 | 46–55 | 1,600–1,900 |
 
 The target was p95 within 50 ms of the host-off figure for N ≤ 16, with
-less memory. The host with glibc's default arenas meets it in every run.
-With `MALLOC_ARENA_MAX=4`, as shipped, p95 rose by 70–124 ms at N = 8–16
-for about 60% less host memory. A limit of 8 kept most of the memory
-saving at the latency of the default arenas. Set in the environment, it
-also applies to the index runs, which were not measured.
+less memory. The host with glibc's default arenas and with
+`MALLOC_ARENA_MAX=8` (as shipped) meet it in every run; 8 uses about half
+the memory. With `MALLOC_ARENA_MAX=4`, p95 rose by 45–257 ms at N = 8–16.
+Set in the environment, the limit also applies to the index runs, which
+were not measured.
 
 **Per-project access and quotas:** create
 `<dataDir>/projects/acme/project.yaml`:

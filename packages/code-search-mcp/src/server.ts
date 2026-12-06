@@ -540,14 +540,15 @@ const SEARCH_HOST_MISSED_STATS = 3;
 /** Longest wait for the host to move to a new index after a run. */
 const SEARCH_HOST_REFRESH_TIMEOUT_MS = 60_000;
 
-/** The search host's environment: the primary's plus MALLOC_ARENA_MAX=4,
+/** The search host's environment: the primary's plus MALLOC_ARENA_MAX=8,
  *  unless the environment sets MALLOC_ARENA_MAX (then that value wins). With
  *  glibc's default (up to 8 arenas per core) the host's malloc keeps memory
  *  freed by LanceDB's many threads: a 200 MB cache host grew to ~5 GB RSS on
- *  Linux, ~1.8 GB with 4 arenas. Only the host: the primary, the workers and
- *  the index child keep the environment as it is. */
+ *  Linux. 8 arenas kept it at ~1.3–1.5 GB at the default's latency; 4 were
+ *  slower (p95 +70–257 ms from 8 concurrent searches). Only the host: the
+ *  primary, the workers and the index child keep the environment as it is. */
 export function searchHostEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
-  return { ...env, MALLOC_ARENA_MAX: env.MALLOC_ARENA_MAX ?? '4' };
+  return { ...env, MALLOC_ARENA_MAX: env.MALLOC_ARENA_MAX ?? '8' };
 }
 
 /** The search host's KnowledgeConfig: CODE_SEARCH_SEARCH_HOST_CACHE_MAX_BYTES

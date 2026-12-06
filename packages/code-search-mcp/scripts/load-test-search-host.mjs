@@ -26,7 +26,7 @@
  * the host (sampled every 250 ms).
  *   off         CODE_SEARCH_SEARCH_HOST unset: every worker opens LanceDB
  *   on          CODE_SEARCH_SEARCH_HOST=1 as shipped (the host alone gets
- *               MALLOC_ARENA_MAX=4)
+ *               MALLOC_ARENA_MAX=8)
  *   on-arenaK   as `on`, with MALLOC_ARENA_MAX=K set on the whole server
  *               (the host included)
  *   on-cache2x  as `on`, with CODE_SEARCH_SEARCH_HOST_CACHE_MAX_BYTES at twice

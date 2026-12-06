@@ -149,8 +149,8 @@ The two dynamic URIs are advertised by `registerResourceTemplates()` on
   cache budget when set, else the shared
   `CODE_SEARCH_STORAGE_CACHE_MAX_BYTES`); workers and index children keep
   the shared budget. Only the host gets `searchHostEnv()`
-  (`MALLOC_ARENA_MAX=4` unless the env sets it: ~60% less host RSS, ~30%
-  less throughput in the load test). The
+  (`MALLOC_ARENA_MAX=8` unless the env sets it: ~55% less host RSS at the
+  default arenas' latency in the load test; 4 arenas were slower). The
   primary polls host `stats` every 5 s;
   `csm:state` carries `searchHost {up, pid, restarts, stats}` → status
   and the `code_search_search_host_*` gauges (registered only when a host
@@ -399,7 +399,7 @@ Tests at `src/__tests__/`:
   host: tools through it, status/metrics, refresh after a run, a killed
   host restarted while a search waits, a stopped (hung) host killed and
   restarted while a search waits, the host's own cache budget and
-  `MALLOC_ARENA_MAX=4` on the host alone).
+  `MALLOC_ARENA_MAX=8` on the host alone).
 - `search-host-config.test.ts` — `searchHostEnv` / `searchHostConfig`
   (the env and config only the host gets; the shared ones untouched).
 - `scripts/load-test-search-host.mjs` (not in `npm test`) — builds an

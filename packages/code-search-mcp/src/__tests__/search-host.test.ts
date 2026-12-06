@@ -4,7 +4,7 @@
  * through it, index runs still write locally, the host moves to each new
  * index, status and metrics show it, and a host killed during a search is
  * restarted while the search waits for it and succeeds. The host alone gets
- * MALLOC_ARENA_MAX=4 and CODE_SEARCH_SEARCH_HOST_CACHE_MAX_BYTES as its cache
+ * MALLOC_ARENA_MAX=8 and CODE_SEARCH_SEARCH_HOST_CACHE_MAX_BYTES as its cache
  * budget; the primary, the workers and the index child keep theirs.
  */
 
@@ -128,7 +128,7 @@ describe('search host (cluster)', () => {
     assert.ok(st.memory.rss > 0);
     assert.ok(st.cache.sizeBytes > 0, 'the LanceDB cache holds something after searches');
     assert.equal(st.cache.maxBytes, 67108864, 'CODE_SEARCH_SEARCH_HOST_CACHE_MAX_BYTES, not the shared 32 MiB');
-    assert.equal(st.mallocArenaMax, '4');
+    assert.equal(st.mallocArenaMax, '8');
     assert.deepEqual(st.limits, { queries: 32, vectorQueries: 8 });
     assert.equal(st.tables[0].project, 'default');
     assert.ok(['p50', 'p95', 'max'].every((k) => typeof st.queueWaitMs[k] === 'number'));
@@ -142,9 +142,9 @@ describe('search host (cluster)', () => {
     assert.match(metrics, /^code_search_search_host_queue_wait_seconds\{quantile="0.95"\} /m);
   });
 
-  it('gives MALLOC_ARENA_MAX=4 to the host alone: not the primary or the workers', async () => {
+  it('gives MALLOC_ARENA_MAX=8 to the host alone: not the primary or the workers', async () => {
     const s = await status();
-    assert.equal(envVar(s.searchHost.pid, 'MALLOC_ARENA_MAX'), '4');
+    assert.equal(envVar(s.searchHost.pid, 'MALLOC_ARENA_MAX'), '8');
     assert.equal(envVar(p.child.pid!, 'MALLOC_ARENA_MAX'), null);
     assert.equal(s.workers.length, 2);
     for (const w of s.workers) assert.equal(envVar(w.pid, 'MALLOC_ARENA_MAX'), null, `worker ${w.pid}`);
