@@ -131,7 +131,29 @@ The two dynamic URIs are advertised by `registerResourceTemplates()` on
   `csm:warmed`); each serves its old one until the new one is ready. Workers mirror its indexing state (`csm:state`, so
   `/status` / `/ready` / `/admin/api/status` agree on every worker) and
   ask it for rate-limit / quota decisions (`csm:rate`, one window per
-  server). See `ARCHITECTURE.md` §3.2.1.
+  server). Each worker sends its `process.memoryUsage()` every 5 s
+  (`csm:memory`); `csm:state` carries every worker's, shown as `workers`
+  in status. See `ARCHITECTURE.md` §3.2.1.
+- Search host (`CODE_SEARCH_SEARCH_HOST=1`, cluster mode only; off by
+  default) — the primary forks `src/search-host.ts` before the workers
+  (knowledge-core `startSearchHost` on
+  `<tmpdir>/csm-search-<primaryPid>.sock`), restarts it when it exits (1,
+  2, 5, then 10 s; 1 s again after a minute up) and kills it after the
+  workers. Only the workers get `CODE_SEARCH_SEARCH_HOST_SOCKET` (via
+  `cluster.fork` env), so their `VectorStore`s read through the host and
+  open no LanceDB; the primary and index children never get it (writer
+  stays local). After each successful run the primary asks the host to
+  `refresh` before the workers warm. Only the host gets
+  `searchHostConfig()` (`CODE_SEARCH_SEARCH_HOST_CACHE_MAX_BYTES` as its
+  cache budget when set, else the shared
+  `CODE_SEARCH_STORAGE_CACHE_MAX_BYTES`); workers and index children keep
+  the shared budget. The host's env is the primary's (no
+  `MALLOC_ARENA_MAX`: 4 arenas cost ~30% throughput in the load test). The
+  primary polls host `stats` every 5 s;
+  `csm:state` carries `searchHost {up, pid, restarts, stats}` → status
+  and the `code_search_search_host_*` gauges (registered only when a host
+  runs). Rollback: unset the flag and restart. See `ARCHITECTURE.md`
+  §3.2.2.
 - `src/transports/http-transport.ts:startHttpTransport(opts)` —
   `node:http` server; `/mcp` is served statelessly by one SDK-v2
   `createMcpHandler` (modern 2026-07-28 era + per-request legacy
@@ -289,7 +311,8 @@ text body for `/metrics`. Pre-declared `metrics` namespace:
 `code_search_queries_total`, `code_search_query_duration_seconds`,
 `code_search_errors_total`, `code_search_index_age_seconds`,
 `code_search_index_chunks_total`, `code_search_vector_index_unindexed_rows`,
-`code_search_vector_index_growth_ratio`.
+`code_search_vector_index_growth_ratio`, and with a search host
+`code_search_search_host_{up,restarts,in_flight,queued,queue_wait_seconds,cache_bytes,rss_bytes}`.
 `InProcessBackend.search` and the MCP search tools (`tools/search.ts`)
 record `queriesTotal` / `queryDuration` / `errors`. The four index gauges
 are owned by `server.ts:collectIndexMetrics`, the `collectMetrics` hook
@@ -366,9 +389,19 @@ Tests at `src/__tests__/`:
 - `projects.test.ts` — P8 registry, scope auth, quota window.
 - End-to-end (spawn the built binaries against a git fixture + a fake
   OpenAI-compatible embedder, helpers in `_harness.ts`, ports
-  47380–47399): `server-cli-args.test.ts`, `server-lifecycle.test.ts`,
+  47380–47419): `server-cli-args.test.ts`, `server-lifecycle.test.ts`,
   `http-index.test.ts` (POST /index + cluster mode), `remote-proxy.test.ts`,
-  `daemon-runtime.test.ts`.
+  `daemon-runtime.test.ts`, `cluster-status.test.ts` (worker memory; no
+  host without the flag), `search-host.test.ts` (cluster with the search
+  host: tools through it, status/metrics, refresh after a run, a killed
+  host restarted while a search waits, the host's own cache budget in its
+  stats).
+- `search-host-config.test.ts` — `searchHostConfig` (the config only the
+  host gets; the shared one untouched).
+- `scripts/load-test-search-host.mjs` (not in `npm test`) — builds an
+  org-scale-shaped index and measures search latency and RSS with the
+  search host off and on (modes `off`, `on`, `on-arenaK`, `on-cache2x`);
+  a cell where every request failed shows its errors and no percentiles.
 
 Build output: bundled `dist/` with three bin entries:
 - `dist/index.js` → `code-search-mcp`

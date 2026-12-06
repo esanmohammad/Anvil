@@ -247,7 +247,80 @@ the new index and swaps it in, answering with the old one until then. Status,
 readiness and rate limits are consistent across workers. Each process (the
 running index and every worker) has its own LanceDB cache, up to about 7 GB by
 default; `CODE_SEARCH_STORAGE_CACHE_MAX_BYTES` caps it per process (a worker's
-old and new search share it).
+old and new search share it). `/admin/api/status` lists every worker's memory
+(`workers`: rss, heapUsed, external, arrayBuffers, reported every 5 s).
+
+**Memory model and the search host (`CODE_SEARCH_SEARCH_HOST=1`):** with the
+default layout every worker opens the index itself, so each holds its own
+LanceDB cache plus LanceDB's native memory outside it (index partitions
+copied during queries, allocator fragmentation): several GB per worker on a
+large index, and the same index data up to N times. With
+`CODE_SEARCH_SEARCH_HOST=1` (cluster mode only; ignored otherwise; off by
+default) the primary starts one search host before the workers, and the
+workers send it their index queries over a local socket
+(`<tmp>/csm-search-<pid>.sock`). Only the host opens the index for searches:
+one cache (its size is set below), one copy of the native memory, and at
+most 32 queries at once (8 of them vector queries; more wait in a queue), so
+memory stays bounded under load and more RAM is left to the operating system's file cache. Index runs still write in
+their own process. After each run the host moves to the new index before the
+workers swap in their new search; it never serves a half-written run. If the
+host dies (killed for memory, say) the primary restarts it within 1–10 s;
+searches wait for it up to 10 s and are retried once, then fail with `search
+temporarily unavailable` (workers never fall back to opening the index
+themselves, which would multiply memory just when it ran out). Status and
+`/metrics` show the host: `searchHost` in `/admin/api/status` (up, restarts,
+memory, cache size, queries in flight and queued, queue wait) and the
+`code_search_search_host_*` gauges.
+
+| Setting | Default | Effect |
+|---|---|---|
+| `CODE_SEARCH_SEARCH_HOST` | off | `1` runs the search host (cluster mode only) |
+| `CODE_SEARCH_SEARCH_HOST_CACHE_MAX_BYTES` | `CODE_SEARCH_STORAGE_CACHE_MAX_BYTES` | The host's LanceDB cache, in bytes. Index runs keep `CODE_SEARCH_STORAGE_CACHE_MAX_BYTES`. `searchHost.stats.cache.maxBytes` in `/admin/api/status` shows the size in use. |
+
+The host uses glibc's default malloc arenas (Linux). Setting
+`MALLOC_ARENA_MAX` limits them for every process of the server, the index
+runs included.
+`searchHost.stats.mallocArenaMax` shows the value in use. In the load
+test below, a limit of 4 cut the host's memory by about 60% but lowered
+throughput by about 30%, so it isn't the default.
+
+Recommended on a 31 GB VM with `CODE_SEARCH_WORKERS=4` (one 4 GiB cache
+instead of four of 2 GiB; index runs keep 2 GiB):
+
+```
+CODE_SEARCH_SEARCH_HOST=1
+CODE_SEARCH_SEARCH_HOST_CACHE_MAX_BYTES=4294967296
+CODE_SEARCH_STORAGE_CACHE_MAX_BYTES=2147483648
+```
+
+**Rollback:** remove `CODE_SEARCH_SEARCH_HOST=1` and restart; nothing on
+disk changes, and `CODE_SEARCH_SEARCH_HOST_CACHE_MAX_BYTES` is ignored
+without it.
+
+**Load test** (`scripts/load-test-search-host.mjs`):
+
+- Linux with glibc, in Docker (12 CPUs, 8 GB).
+- 100k rows × 1536 dims, IVF_FLAT with 67 partitions, nprobes 7.
+- A 100 MB cache per process and 2 workers. With 4 workers and the host
+  off, the server ran out of memory.
+- N concurrent `search_code` clients.
+- Modes ran 1–4 times. A mode with two or more runs ran in both orders; the
+  ranges cover every run.
+
+| | Runs | p95 ms at N = 1 / 4 / 8 / 16 / 32 | req/s, N ≥ 8 | RSS MiB, workers + host |
+|---|---|---|---|---|
+| Host off | 4 | 84–94 / 111–125 / 157–197 / 345–392 / 622–810 | 55–72 | 5,700–6,800 |
+| Host on | 4 | 73–84 / 100–133 / 152–191 / 337–392 / 637–776 | 47–61 | 3,500–4,300 |
+| Host on, 2× host cache | 1 | 69 / 94 / 161 / 343 / 994 | 44–58 | 3,500–3,800 |
+| Host on, `MALLOC_ARENA_MAX=4` | 2 | 58–68 / 107–118 / 227–230 / 430–469 / 881–887 | 40–43 | 1,500–1,800 |
+| Host on, `MALLOC_ARENA_MAX=8` | 2 | 53–63 / 89–121 / 173–183 / 349–357 / 722–908 | 46–55 | 1,600–1,900 |
+
+The target was p95 within 50 ms of the host-off figure for N ≤ 16, with
+less memory. The host as shipped meets it in every run. With
+`MALLOC_ARENA_MAX=4`, p95 rose by 70–124 ms at N = 8–16. A limit of 8
+kept most of the memory saving at the latency of the host as shipped. Set
+in the environment, it also applies to the index runs, which were not
+measured.
 
 **Per-project access and quotas:** create
 `<dataDir>/projects/acme/project.yaml`:
@@ -267,7 +340,7 @@ quotas:
 | `GET /ready` | 200 once the index can serve |
 | `GET /status` | Indexing phase and recent history |
 | `GET /version` | Version info |
-| `GET /metrics` | Prometheus: queries, latency, errors, index age, chunks per repo, vector-index health |
+| `GET /metrics` | Prometheus: queries, latency, errors, index age, chunks per repo, vector-index health, search host (when on) |
 | `GET /admin/api/status` | JSON status (auth required when auth is on) |
 | `POST /index` | `{"path": "/repos", "force": false}` re-indexes the served project (409 if one is running) |
 
@@ -373,6 +446,7 @@ the automatic value.
 | The CLI and the MCP client see different results | They're using different project names. Pass the same `--project` to both. |
 | Exit status 2 at startup | An unknown flag or invalid value. The message names it. |
 | `/ready` stays 503 | The first index is still running. Watch `GET /status` or the server log. |
+| Searches fail with `search temporarily unavailable` | The search host (`CODE_SEARCH_SEARCH_HOST=1`) was down for more than 10 s. Check `searchHost` in `/admin/api/status` (`up`, `restarts`) and the log's `Search host … exited` lines; a host killed for memory restarts on its own. To go back to per-worker search, remove the flag and restart. |
 | Slow natural-language queries under load on a very large index | Add real queries in `calibration_queries.json` (see above), so the automatic count fits them. If still too slow, cap probes per query with `CODE_SEARCH_VECTOR_NPROBES` (e.g. 10–15% of the partition count shown by `index_status`): this trades recall for throughput, and the index log shows how much. |
 
 **Start over:** `code-search reset --project acme` deletes that project's
@@ -425,6 +499,7 @@ Every setting is also a flag: `--<dotted.path> <value>`, e.g.
 | `VECTOR_RETRAIN_RATIO` | `0.3` | Retrain the vector index once rows written since its training reach this share of it (`0` = never) |
 | `LANCE_RETENTION_HOURS` | `1` | How long superseded index versions are kept |
 | `STORAGE_*` | local disk | See [step 9](#9-stateless-deployments-object-storage) |
+| `SEARCH_HOST_CACHE_MAX_BYTES` | `STORAGE_CACHE_MAX_BYTES` | The search host's LanceDB cache in bytes; see [step 7](#7-run-a-team-server) |
 | `GITHUB_TOKEN` | none | For `github:` sources |
 
 ### Server
@@ -437,6 +512,7 @@ Every setting is also a flag: `--<dotted.path> <value>`, e.g.
 | `AUTH_JWT_SECRET` / `AUTH_JWT_ISSUER` | none / `code-search-mcp` | JWT validation |
 | `RATE_LIMIT_PER_MINUTE` | `100` | Per caller, sliding window |
 | `WORKERS` | `1` | HTTP worker processes (2–16) |
+| `SEARCH_HOST` | off | `1` runs one search host for all workers (with `WORKERS` > 1); see [step 7](#7-run-a-team-server) |
 | `SERVER` / `API_KEY` | none | Remote-proxy target and key |
 
 ### LLM enrichment (optional)

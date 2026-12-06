@@ -120,6 +120,8 @@ interface ServerContext {
   indexReady: boolean;
   startedAt: number;
   indexing: IndexingState;       // status / phase / message / percent / history(50)
+  workers?: WorkerMemory[];      // cluster worker: every worker's memory (§3.2.1)
+  searchHost?: SearchHostState;  // cluster worker with a search host (§3.2.2)
 }
 ```
 
@@ -162,7 +164,11 @@ into a `node:cluster` primary that forks N workers sharing the listen port.
   writer's indexing from any worker. Rate-limit and quota checks go to the
   primary (`csm:rate`), so a limit applies to the whole server, not per
   worker (fallback to the worker's own window if the primary doesn't answer
-  in 2 s).
+  in 2 s). Each worker sends its `process.memoryUsage()` (rss, heapUsed,
+  external, arrayBuffers) to the primary at start and every 5 s
+  (`csm:memory`); `csm:state` carries the latest of every worker, so
+  `/status` and `/admin/api/status` list them all (`workers`) from any
+  worker.
 - **The primary** never serves HTTP. It forks the workers and is the sole
   writer: the startup `autoIndex`, the reindex schedule and forwarded index
   requests each run in a child process (`src/index-child.ts`: it says
@@ -181,6 +187,67 @@ into a `node:cluster` primary that forks N workers sharing the listen port.
   then load. It respawns workers that die and forwards SIGINT/SIGTERM to
   them and to a running index child; a worker or index child whose primary
   is gone exits.
+
+### 3.2.2 Search host (`CODE_SEARCH_SEARCH_HOST=1`)
+
+Off by default, and ignored outside cluster mode. With it, one process runs
+every LanceDB read of the workers, so one LanceDB cache serves them all
+instead of one cache (plus its native memory) per worker:
+
+```
+                 ┌──────────── primary (no HTTP) ────────────┐
+                 │ forks + restarts: search host, workers,    │
+                 │ index-child (per run)                      │
+                 └───┬───────────────┬───────────────────┬───┘
+         HTTP ──► worker 1..N        │ IPC: refresh,      │ fork per run
+         (MCP)   VectorStore logic   │ stats              │
+                 + RemoteExecutor ─► search host        index-child
+                   (Unix socket)     one LanceDB         (writer, own
+                                     connection +        LanceDB, no
+                                     Session per project socket)
+```
+
+- `src/search-host.ts`, forked by the primary before the workers (the
+  index-child pattern: `ready` → `start {socketPath, config}` →
+  `listening`; then `refresh` / `stats` requests answered by id). It runs
+  knowledge-core `startSearchHost` on `<os.tmpdir()>/csm-search-<primaryPid>.sock`
+  (mode 0600; a stale file is removed first): tables open on first use,
+  lazily consistent; a table moves to the writer's latest version only on
+  `refresh` or a changed `index_generation` (30 s poll); at most 32 queries
+  run at once, 8 of them vector queries, the rest queue.
+- Restarted when it exits, after 1, 2, 5, then 10 s while it keeps exiting
+  (1 s again once it ran a minute). Killed after the workers on
+  SIGTERM/SIGINT; it closes its socket on SIGTERM and when the primary goes
+  away.
+- Only the workers get `CODE_SEARCH_SEARCH_HOST_SOCKET` (`cluster.fork`
+  env, respawns included): knowledge-core's `resolveStorage` then builds
+  their `VectorStore`s on a `RemoteExecutor` and opens no LanceDB. The
+  primary and the index child never have it, so the writer keeps its own
+  connection. nprobes stays a worker decision, sent in each vector query.
+- Only the host gets `searchHostConfig(resolvedKnowledgeConfig())`:
+  `CODE_SEARCH_SEARCH_HOST_CACHE_MAX_BYTES`, parsed as
+  `STORAGE_CACHE_MAX_BYTES` is (a positive integer, else ignored), replaces
+  the shared LanceDB cache budget. The primary, the workers and the index
+  child keep `CODE_SEARCH_STORAGE_CACHE_MAX_BYTES`. The host's environment
+  is the primary's, so glibc's default malloc arenas: `MALLOC_ARENA_MAX=4`
+  on the host cut its RSS by about 60% in the load test but its throughput
+  by about 30%, missing the p95 bar from 8 concurrent searches.
+  `stats.mallocArenaMax` shows the value in effect.
+- While the host is down a worker's query waits for it (up to 10 s, then
+  `search temporarily unavailable`); a query whose connection dropped is
+  sent once more to the restarted host. No worker falls back to opening
+  LanceDB itself: that would multiply memory exactly when it ran out.
+- After each successful run the primary sends the host `refresh` (next to
+  `csm:invalidate`) and the workers' warm-ups wait for it, so their new
+  searches read the new index.
+- The primary asks for the host's `stats` every 5 s and adds
+  `searchHost {up, pid, restarts, stats}` to `csm:state`: `stats` has the
+  host's memory and `mallocArenaMax`, its LanceDB cache (bytes, items and
+  the budget `maxBytes`), queries in flight and queued, queue wait and
+  query time p50/p95/max over its last 1000 queries, and each table's
+  version.
+- Rollback: unset `CODE_SEARCH_SEARCH_HOST` and restart; nothing on disk
+  changes.
 
 ### 3.3 `createMcpServerInstance(ctx)` — per-request MCP wiring
 
@@ -271,7 +338,12 @@ the writer's blobs, so cluster workers report the writer's index):
 successful index — the newer of the stats rollup's `lastIndexed` and this
 process's own last success), `code_search_index_chunks_total{project,repo}`,
 and the two `code_search_vector_index_*` gauges. The collector clears these
-gauges each scrape, so a vanished blob drops its series.
+gauges each scrape, so a vanished blob drops its series. With a search host
+(§3.2.2) the scrape also sets, from the state the primary last sent:
+`code_search_search_host_up`, `_restarts`, `_in_flight`, `_queued`,
+`_queue_wait_seconds{quantile="0.5"|"0.95"}`, `_cache_bytes` and
+`_rss_bytes` (registered only when a host runs). `/status` and
+`/admin/api/status` show `workers` (cluster) and `searchHost`.
 
 ## 5. Auth middleware (`src/middleware/auth.ts`)
 
@@ -534,6 +606,9 @@ clears it for tests.
 | `LLM_BASE_URL` | — | |
 | `CLAUDE_BIN` | `claude` | |
 | `WORKERS` | `1` | >1 → cluster mode (§3.2.1) |
+| `SEARCH_HOST` | off | `1` → in cluster mode, a search host runs the workers' LanceDB reads (§3.2.2); ignored otherwise |
+| `SEARCH_HOST_CACHE_MAX_BYTES` | `STORAGE_CACHE_MAX_BYTES` | the search host's LanceDB cache budget in bytes (§3.2.2); index runs and workers without a host keep `STORAGE_CACHE_MAX_BYTES` |
+| `SEARCH_HOST_SOCKET` | — | internal: set by the primary on its workers only (never set it yourself) |
 
 `resolveLlmMode(explicit, apiKey)` mirrors agent-core's single-shot (what
 indexing actually uses), with `explicit` = `ANVIL_LLM_MODE` (bridged from
@@ -594,9 +669,12 @@ packages/code-search-mcp/
 ├── CLAUDE.md
 ├── ARCHITECTURE.md
 ├── build.mjs                                ← esbuild bundle script
+├── scripts/load-test-search-host.mjs        ← search-host load test (not in npm test)
 └── src/
     ├── index.ts                             ← code-search-mcp entry + mode dispatch
     ├── server.ts                            ← startServer + ServerContext + autoIndex + trackedIndex
+    ├── index-child.ts                       ← one index run in its own process (cluster)
+    ├── search-host.ts                       ← search host process (cluster, CODE_SEARCH_SEARCH_HOST=1)
     │
     ├── core/
     │   ├── config.ts                        ← unified CodeSearchConfig resolver
@@ -660,6 +738,9 @@ search metrics, stateless HTTP, `/metrics` endpoint + index collector,
 observability, project registry, HTTP auth, plus end-to-end tests that
 spawn the built binaries against a git fixture and a fake
 OpenAI-compatible embedder (`_harness.ts`): argv handling, server
-lifecycle, `POST /index` + cluster mode, remote proxy, daemon runtime.
+lifecycle, `POST /index` + cluster mode, cluster status (worker memory),
+the search host in a cluster (tools through it, status and metrics, refresh
+after a run, a killed host restarted while a search waits, its own cache
+budget), remote proxy, daemon runtime.
 Retrieval and indexing behaviour is covered by
 `@esankhan3/anvil-knowledge-core`'s tests.
