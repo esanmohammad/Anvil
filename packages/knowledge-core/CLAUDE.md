@@ -196,7 +196,9 @@ store, hybrid retrieval, project graph, structural hashing, repo profiling.
   (`searchHostClient(path)`), multiplexed by id, 30 s reply timeout; a
   request whose connection dropped (or a `retryable` reply) is retried once
   after reconnecting; connecting waits up to 10 s with backoff, then
-  `SearchUnavailableError` ("search temporarily unavailable"). No local
+  `SearchUnavailableError` ("search temporarily unavailable"), as does a
+  reply timeout. `VectorStore`'s reads rethrow it (their catch-all `[]`
+  is for LanceDB errors only), and `hasIndex` doesn't cache it. No local
   fallback. `RemoteExecutor(client, project)` is the `TableExecutor` on
   the host. `resolveStorage` builds `vectors` as
   `VectorStore.withExecutor(RemoteExecutor, indexConfig)` whenever

@@ -17,10 +17,11 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { randomBytes } from 'node:crypto';
 import { VectorStore } from '../vector-store.js';
+import { HybridRetriever } from '../retriever.js';
 import { FsBlobStore } from '../storage/fs-blob-store.js';
 import { resolveStorage } from '../storage/resolve.js';
 import type { KnowledgeConfig } from '../config.js';
-import type { CodeChunk } from '../types.js';
+import type { CodeChunk, EmbeddingProvider } from '../types.js';
 import { FrameDecoder, FrameError, encodeFrame, type Frame } from '../search-host/protocol.js';
 import { startSearchHost, type SearchHost } from '../search-host/server.js';
 import { RemoteExecutor, SearchHostClient, SearchUnavailableError, searchHostClient } from '../search-host/client.js';
@@ -408,6 +409,71 @@ describe('search host client failures', () => {
     } finally {
       client.close();
       await new Promise<void>((r) => silent.close(() => r()));
+    }
+  });
+
+  it('a store\'s reads fail with "search temporarily unavailable" while no host answers; none reads as no rows', async () => {
+    const store = VectorStore.withExecutor(new RemoteExecutor(new SearchHostClient(sockPath(), { connectWaitMs: 200 }), 'p'));
+    const reads: Array<[string, () => Promise<unknown>]> = [
+      ['vectorSearch', () => store.vectorSearch([1, 2, 3, 4])],
+      ['fullTextSearch', () => store.fullTextSearch('createOrder')],
+      ['phraseSearch', () => store.phraseSearch('create an order now')],
+      ['searchByEntityName', () => store.searchByEntityName(['createOrder'])],
+      ['searchByEntitySubstring', () => store.searchByEntitySubstring('createOrder')],
+      ['getByIds', () => store.getByIds(['c1'])],
+      ['getChunksByEntity', () => store.getChunksByEntity([{ repoName: 'r', filePath: 'f.ts' }])],
+      ['getChunksByFile', () => store.getChunksByFile('r', 'f.ts')],
+    ];
+    await Promise.all(reads.map(([name, read]) => assert.rejects(read(), SearchUnavailableError, name)));
+    // search_exact's retrieval (bm25 mode) fails too, instead of finding nothing.
+    const embedder = { name: 'stub', dimensions: 4, embedSingle: async () => [1, 2, 3, 4] } as unknown as EmbeddingProvider;
+    const retriever = new HybridRetriever(store, embedder, null, { maxChunks: 10, maxTokens: 40000, hybridWeights: { vector: 0.5, bm25: 0.5, graph: 0.2 } });
+    await assert.rejects(retriever.retrieve('createOrder', { mode: 'bm25' }), SearchUnavailableError);
+  });
+
+  it('a search the host doesn\'t answer fails after one reply timeout, as "search temporarily unavailable"', async () => {
+    const path = sockPath();
+    let requests = 0;
+    const silent = createServer((s) => {
+      const decoder = new FrameDecoder();
+      s.on('data', (c: Buffer) => { requests += decoder.push(c).length; });
+    });
+    await new Promise<void>((r) => silent.listen(path, () => r()));
+    const client = new SearchHostClient(path, { timeoutMs: 200 });
+    try {
+      const store = VectorStore.withExecutor(new RemoteExecutor(client, 'p'));
+      await assert.rejects(store.fullTextSearch('createOrder'), (err: Error) => {
+        assert.ok(err instanceof SearchUnavailableError, String(err));
+        assert.match(err.message, /search temporarily unavailable \(search host did not answer within/);
+        return true;
+      });
+      assert.equal(requests, 1, 'the index list timed out; no FTS query waited out a second timeout');
+    } finally {
+      client.close();
+      await new Promise<void>((r) => silent.close(() => r()));
+    }
+  });
+
+  it('forgets an outage at a store\'s first search: once the host is back, the search uses the table\'s indexes', async (t) => {
+    if (!(await lanceAvailable())) return t.skip('lancedb unavailable');
+    const f = await fixture(20);
+    const socketPath = sockPath(); // no host there yet
+    const client = new SearchHostClient(socketPath, { connectWaitMs: 200 });
+    let late: SearchHost | undefined;
+    try {
+      await f.writer.ensureFtsIndex();
+      // "base fn" matches only identifier parts (baseFn3: base, fn, 3), which
+      // only the split column's index holds.
+      const want = (await f.reader.fullTextSearch('base fn', 50)).map((h) => h.chunk.id).sort();
+      assert.equal(want.length, 20);
+      const store = VectorStore.withExecutor(new RemoteExecutor(client, 'p'));
+      await store.fullTextSearch('base fn', 50).catch(() => []);
+      late = await startSearchHost({ socketPath, config: f.config, pollMs: 0, log: quiet });
+      assert.deepEqual((await store.fullTextSearch('base fn', 50)).map((h) => h.chunk.id).sort(), want);
+    } finally {
+      client.close();
+      await late?.close();
+      await f.close();
     }
   });
 });

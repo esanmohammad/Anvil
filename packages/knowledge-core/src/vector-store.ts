@@ -9,6 +9,7 @@ import type {
   VectorIndexType,
 } from './storage/ports.js';
 import { LocalExecutor, type TableExecutor } from './table-executor.js';
+import { SearchUnavailableError } from './search-host/client.js';
 
 /** A LanceDB store left 0-byte/truncated by a prior killed-mid-write (OOM /
  *  SIGKILL / ENOSPC). Surfaces as a lance IO / "Invalid range" / generic
@@ -121,6 +122,12 @@ function executorOnlyError(): Error {
   return new Error(
     '[knowledge-core] this VectorStore reads through a query executor (VectorStore.withExecutor) and holds no LanceDB table: write-path methods need a store opened with a path.',
   );
+}
+
+/** Rethrows a search host that can't be reached or doesn't answer: a read
+ *  that turned it into no rows would report "nothing found" for an outage. */
+function rethrowUnavailable(err: unknown): void {
+  if (err instanceof SearchUnavailableError) throw err;
 }
 
 export class VectorStore implements VectorStorePort {
@@ -615,7 +622,8 @@ export class VectorStore implements VectorStorePort {
         score: s,
         source: 'bm25' as const,
       }));
-    } catch {
+    } catch (err) {
+      rethrowUnavailable(err);
       // FTS index may not exist
       return [];
     }
@@ -630,7 +638,13 @@ export class VectorStore implements VectorStorePort {
     this.indexNames ??= (async () => {
       const indexes = await this.executor!.listIndices();
       return new Set(indexes.map((i) => i.name));
-    })().catch(() => new Set<string>());
+    })().catch((err) => {
+      if (!(err instanceof SearchUnavailableError)) return new Set<string>();
+      // No answer from the search host says nothing about the table's
+      // indexes: ask again on the next search.
+      this.indexNames = undefined;
+      throw err;
+    });
     return (await this.indexNames).has(name);
   }
 
@@ -650,7 +664,8 @@ export class VectorStore implements VectorStorePort {
         score: 1,
         source: 'exact' as const,
       }));
-    } catch {
+    } catch (err) {
+      rethrowUnavailable(err);
       return [];
     }
   }
@@ -696,7 +711,8 @@ export class VectorStore implements VectorStorePort {
           score: 1 - r * 0.2,
           source: 'exact' as const,
         }));
-    } catch {
+    } catch (err) {
+      rethrowUnavailable(err);
       return [];
     }
   }
@@ -716,7 +732,8 @@ export class VectorStore implements VectorStorePort {
         score: r._score ?? r._relevance_score ?? 0.5,
         source: 'phrase' as const,
       }));
-    } catch {
+    } catch (err) {
+      rethrowUnavailable(err);
       // PhraseQuery unavailable (old binding) or index lacks positions — no-op.
       return [];
     }
@@ -730,7 +747,8 @@ export class VectorStore implements VectorStorePort {
       // With the scalar index on `id` this is an indexed lookup, not a scan.
       const results = await this.executor.run({ kind: 'scan', where: filter, select: CHUNK_COLUMNS });
       return results.map((r: any) => rowToChunk(r));
-    } catch {
+    } catch (err) {
+      rethrowUnavailable(err);
       return [];
     }
   }
@@ -773,7 +791,8 @@ export class VectorStore implements VectorStorePort {
         score: 0.75,
         source: 'graph' as const,
       }));
-    } catch {
+    } catch (err) {
+      rethrowUnavailable(err);
       return [];
     }
   }
@@ -795,7 +814,8 @@ export class VectorStore implements VectorStorePort {
         entityName: r.entityName || '',
         tokens: r.tokens || 0,
       }));
-    } catch {
+    } catch (err) {
+      rethrowUnavailable(err);
       return [];
     }
   }

@@ -15,7 +15,9 @@ import { connect, type Socket } from 'node:net';
 import { encodeQuerySpec, rowsFromIPC, type IndexInfo, type QuerySpec, type TableExecutor } from '../table-executor.js';
 import { FrameDecoder, REQUEST_TIMEOUT_MS, encodeFrame, type ReplyHeader, type RequestHeader } from './protocol.js';
 
-/** The error a search sees when the host can't be reached in time. */
+/** The error a search sees when the host can't be reached, or doesn't
+ *  answer, in time. VectorStore's reads let it through: it must not read as
+ *  "nothing found". */
 export class SearchUnavailableError extends Error {
   constructor(detail: string) {
     super(`search temporarily unavailable (${detail})`);
@@ -73,7 +75,7 @@ export class SearchHostClient {
     const reply = await new Promise<{ header: ReplyHeader; body: Buffer }>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.settle(id);
-        reject(new Error(`search host did not answer within ${Math.round(this.timeoutMs / 1000)}s`));
+        reject(new SearchUnavailableError(`search host did not answer within ${Math.round(this.timeoutMs / 1000)}s`));
       }, this.timeoutMs);
       this.pending.set(id, { resolve, reject, timer });
       socket.ref(); // a request in flight keeps the process alive
