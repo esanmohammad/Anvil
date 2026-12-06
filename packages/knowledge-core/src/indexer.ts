@@ -3,7 +3,7 @@ import { join, basename } from 'node:path';
 import { tmpdir } from 'node:os';
 
 import type { FileIndexEntry } from '@esankhan3/anvil-knowledge-core';
-import { createEmbeddingProvider } from '@esankhan3/anvil-knowledge-core';
+import { EmbeddingContentBlockedError, createEmbeddingProvider, embedSkippingBlocked } from '@esankhan3/anvil-knowledge-core';
 import { resolveStorage, invalidateGraphStores } from './storage/resolve.js';
 import type { BlobStorePort, StorageBundle } from './storage/ports.js';
 import { calibratedNprobes, calibrationKey, maintainVectorIndex, readVectorIndexHealth } from './vector-index-maintenance.js';
@@ -785,8 +785,12 @@ export class KnowledgeIndexer {
     const calibration = {
       calibrationKey: calibrationKey({ realQueriesHash: realQueries ? contentHash(JSON.stringify(realQueries)).slice(0, 12) : undefined }),
     };
+    // A text the embedding provider refuses as blocked is left out of the probes.
+    const embedProbes = async (texts: string[]): Promise<number[][]> =>
+      (await embedSkippingBlocked(createEmbeddingProvider(config.embedding), texts, () => {}))
+        .filter((v): v is number[] => v !== null);
     const probes = async (): Promise<number[][]> => {
-      if (realQueries) return createEmbeddingProvider(config.embedding).embed(realQueries);
+      if (realQueries) return embedProbes(realQueries);
       if (named < CALIBRATION_PROBES * 20) {
         const inScope = new Set(scope);
         const others = repoNames.filter((n) => !inScope.has(n));
@@ -799,7 +803,7 @@ export class KnowledgeIndexer {
           if (named >= CALIBRATION_PROBES * 20) break;
         }
       }
-      return probeChunks.length > 0 ? createEmbeddingProvider(config.embedding).embed(calibrationProbeTexts(probeChunks)) : [];
+      return probeChunks.length > 0 ? embedProbes(calibrationProbeTexts(probeChunks)) : [];
     };
 
     if (newChunkCount === 0 && deletedFiles.length === 0) {
@@ -867,7 +871,14 @@ export class KnowledgeIndexer {
     // dimension change never reuses a vector.
     let reused = 0;
     let sameSpace: Promise<boolean> | undefined;
-    const embedBatch = async (chunks: CodeChunk[]): Promise<number[][]> => {
+    // A chunk the embedding provider refuses as blocked content (the LiteLLM
+    // gateway's guardrails) is skipped and logged instead of failing the run, and
+    // tried again whenever its repo next changes. More than a few files' worth
+    // points at a provider-wide policy change rather than a few test files, so
+    // the run fails as before.
+    const maxBlocked = Math.max(50, Math.ceil(newChunkCount * 0.01));
+    let blocked = 0;
+    const embedBatch = async (chunks: CodeChunk[]): Promise<Array<number[] | null>> => {
       const texts = chunks.map((c) => c.contextualizedContent);
       const hashes = texts.map(contentHash);
       const known = await vectorStore.getVectorsByContentHash([...new Set(hashes)]);
@@ -880,6 +891,10 @@ export class KnowledgeIndexer {
         sameSpace ??= embedder.embed([texts[hit]]).then(([v]) => {
           probe = v;
           return v.length === stored.length && cosineSimilarity(v, stored) > 0.99;
+        }, (err: unknown) => {
+          // A blocked probe text can't confirm the space: reuse nothing this run.
+          if (err instanceof EmbeddingContentBlockedError) return false;
+          throw err;
         });
         if (!(await sameSpace)) {
           vectors.fill(undefined);
@@ -891,12 +906,19 @@ export class KnowledgeIndexer {
         }
       }
       const missing = vectors.flatMap((v, i) => (v ? [] : [i]));
+      const out: Array<number[] | null> = vectors.map((v) => v ?? null);
       if (missing.length > 0) {
-        const fresh = await embedder.embed(missing.map((i) => texts[i]));
-        missing.forEach((i, k) => { vectors[i] = fresh[k]; });
+        const fresh = await embedSkippingBlocked(embedder, missing.map((i) => texts[i]), (k, reason) => {
+          const c = chunks[missing[k]];
+          log(`  Skipped ${c.repoName}/${c.filePath}:${c.startLine}-${c.endLine}: the embedding provider blocked it (${reason})`);
+          if (++blocked > maxBlocked) {
+            throw new Error(`${blocked} chunks blocked by the embedding provider, more than the ${maxBlocked} a run skips: a provider policy change, not a few files, is the likely cause, so the run fails.`);
+          }
+        });
+        missing.forEach((i, k) => { out[i] = fresh[k]; });
       }
       reused += fromStore;
-      return vectors as number[][];
+      return out;
     };
 
     // Stream the scope's chunk files a second time and embed only the new ones, in batches.
@@ -947,7 +969,10 @@ export class KnowledgeIndexer {
         try {
           const batchEmbeddings = await embedBatch(batchChunks);
           if (aborted) return;
-          pending.push(...batchChunks.map((chunk, j) => ({ ...chunk, embedding: batchEmbeddings[j] })));
+          batchChunks.forEach((chunk, j) => {
+            const embedding = batchEmbeddings[j];
+            if (embedding) pending.push({ ...chunk, embedding });
+          });
           embedded += batchChunks.length;
           batchesDone++;
           if (pending.length >= WRITE_ROWS) await flush();
@@ -1012,7 +1037,7 @@ export class KnowledgeIndexer {
     // appends into every index, compacts, prunes).
     await traceMemory('scalar indexes', log, () => vectorStore.ensureScalarIndexes());
     const vectorIndex = await maintainVectorIndex(vectorStore, storage.blobs, { rowsWritten: stored, rowsDeleted, probes, ...calibration });
-    log(`Stored ${newChunkCount} new chunks in LanceDB (${reused} reused by content, ${deletedFiles.length} files re-planned)`);
+    log(`Stored ${newChunkCount - blocked} new chunks in LanceDB (${reused} reused by content, ${deletedFiles.length} files re-planned${blocked ? `, ${blocked} blocked by the embedding provider and skipped` : ''})`);
     // The stale-file list is applied — clear it, or a later no-change cycle
     // (buildKB returns early without rewriting it) would wipe those files again
     // with nothing left to re-embed them.

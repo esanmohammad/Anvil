@@ -59,6 +59,53 @@ function isRetryableNetworkError(err: unknown): boolean {
   );
 }
 
+/** The provider refused the request's content as blocked: the Brevo LiteLLM
+ *  gateway's guardrails, which source code trips with SQL-injection tests and
+ *  jailbreak test strings, answer HTTP 500 "Content blocked: …". The same input
+ *  is refused every time, so it is never retried; see embedSkippingBlocked. */
+export class EmbeddingContentBlockedError extends Error {
+  /** The provider's reason, e.g. "Content blocked: prompt_injection_sql …". */
+  readonly reason: string;
+  constructor(message: string) {
+    super(message);
+    this.name = 'EmbeddingContentBlockedError';
+    this.reason = /Content blocked:[^"}]*/i.exec(message)?.[0].trim() ?? message.slice(0, 200);
+  }
+}
+
+const CONTENT_BLOCKED = /Content blocked:/i;
+
+/** Embed `texts`, leaving null for each text the provider refuses as blocked
+ *  content (onBlocked gets its index and the reason): a refused request is split
+ *  in halves until each refused text is alone, so every other text still embeds.
+ *  Any other error is thrown as before. */
+export async function embedSkippingBlocked(
+  embedder: EmbeddingProvider,
+  texts: string[],
+  onBlocked: (index: number, reason: string) => void,
+): Promise<Array<number[] | null>> {
+  const out: Array<number[] | null> = texts.map(() => null);
+  const run = async (lo: number, hi: number): Promise<void> => {
+    try {
+      const vectors = await embedder.embed(texts.slice(lo, hi));
+      // A short reply would leave texts null, i.e. silently skipped as blocked.
+      if (vectors.length !== hi - lo) throw new Error(`${embedder.name} returned ${vectors.length} embeddings for ${hi - lo} texts`);
+      vectors.forEach((v, k) => { out[lo + k] = v; });
+    } catch (err) {
+      if (!(err instanceof EmbeddingContentBlockedError)) throw err;
+      if (hi - lo === 1) {
+        onBlocked(lo, err.reason);
+        return;
+      }
+      const mid = (lo + hi) >>> 1;
+      await run(lo, mid);
+      await run(mid, hi);
+    }
+  };
+  if (texts.length > 0) await run(0, texts.length);
+  return out;
+}
+
 async function embedFetch(opts: {
   url: string;
   apiKey?: string;
@@ -97,15 +144,17 @@ async function embedFetch(opts: {
         rlAttempt++;
         continue;
       }
+      const body = await response.text().catch(() => ''); // read even when retrying, so the socket is released
+      const message = `${opts.provider} embedding request failed (${response.status}): ${body.slice(0, 500)}`;
+      if (CONTENT_BLOCKED.test(body)) throw new EmbeddingContentBlockedError(message);
       if (response.status >= 500 && netAttempt < maxRetries) {
-        await response.text().catch(() => {});
         await sleep(embedBackoffMs(netAttempt));
         netAttempt++;
         continue;
       }
-      const body = await response.text().catch(() => '');
-      throw new Error(`${opts.provider} embedding request failed (${response.status}): ${body.slice(0, 500)}`);
+      throw new Error(message);
     } catch (err) {
+      if (err instanceof EmbeddingContentBlockedError) throw err;
       if (isRetryableNetworkError(err) && netAttempt < maxRetries) {
         await sleep(embedBackoffMs(netAttempt));
         netAttempt++;

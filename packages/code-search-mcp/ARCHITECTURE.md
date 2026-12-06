@@ -508,8 +508,12 @@ not knowledge-core's `ANVIL_HOME`-based loaders.
 | `list_repos` | `loadAllProfiles(project)` (knowledge-core) |
 | `get_repo_profile` | `loadProfile(project, repo)` |
 
-`list_repos` falls back to `discoverRepos(directoryPath)` when no
-profiles exist (renders `(not yet profiled)` list).
+`list_repos` returns 100 repos per page in name order (`limit`, `offset`),
+narrowed by `query` (every word, case-insensitive, over name, role, domain
+and description), and names the next page's offset: the whole org-scale list
+is far over an agent's tool-result limit. It falls back to
+`discoverRepos(directoryPath)` when no profiles exist (a `not yet profiled`
+list, paged the same way).
 
 ### 7.4 Index (`tools/index-tools.ts`)
 

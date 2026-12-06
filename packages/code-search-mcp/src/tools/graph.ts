@@ -497,7 +497,7 @@ export async function handleGraphTool(
       const repo = args.repo as string;
       const limit = (args.limit as number | undefined) ?? 50;
       const graph = await blobs.getJson<{ nodes?: any[]; links?: any[] }>(`${repo}/graph.json`);
-      if (!graph) return toolError(`No graph found for repo "${repo}" — check the name with list_repos.`);
+      if (!graph) return toolError(`No graph found for repo "${repo}" — find the name with list_repos and a query.`);
       const nodes = graph.nodes ?? [];
       const links = graph.links ?? [];
       const byType = new Map<string, number>();
@@ -679,7 +679,7 @@ export async function handleGraphTool(
       const repo = args.repo as string;
       const limit = (args.limit as number | undefined) ?? 50;
       const graph = await blobs.getJson<{ nodes?: any[]; links?: any[] }>(`${repo}/graph.json`);
-      if (!graph) return toolError(`No graph found for repo "${repo}" — check the name with list_repos.`);
+      if (!graph) return toolError(`No graph found for repo "${repo}" — find the name with list_repos and a query.`);
       const ENTITY_TYPES = new Set(['function', 'method', 'class', 'struct', 'enum', 'trait']);
       const inDegree = new Map<string, number>();
       for (const l of (graph.links ?? []) as any[]) {

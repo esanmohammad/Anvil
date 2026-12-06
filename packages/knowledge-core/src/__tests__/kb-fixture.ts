@@ -1,7 +1,8 @@
 /**
  * Shared fixture for indexing integration tests: a temp workspace of git
  * repos, a data dir (CODE_SEARCH_DATA_DIR), and a local OpenAI-compatible
- * embedding stub (deterministic vector per model + text) that counts embedded texts.
+ * embedding stub (deterministic vector per model + text) that counts embedded texts
+ * and can refuse inputs the way the Brevo LiteLLM gateway's guardrails do.
  * Drives the real buildKB + embedChunks and a real LanceDB table.
  */
 
@@ -26,6 +27,13 @@ export interface KbFixture {
   storage: () => StorageBundle;
   /** Texts sent to the embedder so far. */
   embedded: () => number;
+  /** The `input` of every embedding request so far, refused ones included. */
+  requests: () => string[][];
+  /** Refuse any request with an input containing `phrase` (null: refuse nothing),
+   *  answering as the gateway's guardrails do: HTTP 500 "Content blocked: …". */
+  block: (phrase: string | null) => void;
+  /** Progress lines of the last index(). */
+  log: () => string[];
   /** Create + commit a repo under the workspace. */
   repo: (name: string, files: Record<string, string>) => void;
   write: (repo: string, rel: string, content: string) => void;
@@ -53,11 +61,20 @@ export async function withKbFixture(
   process.env.CODE_SEARCH_DATA_DIR = join(root, 'data');
 
   let texts = 0;
+  const requests: string[][] = [];
+  let blocked: string | null = null;
+  let lastLog: string[] = [];
   const stub: Server = createServer((req, res) => {
     let raw = '';
     req.on('data', (c) => { raw += c; });
     req.on('end', () => {
       const { input, model } = JSON.parse(raw) as { input: string[]; model: string };
+      requests.push(input);
+      if (blocked !== null && input.some((text) => text.includes(blocked!))) {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: `Content blocked: prompt_injection_jailbreak category keyword '${blocked}'`, type: 'None', param: 'None', code: '500' } }));
+        return;
+      }
       texts += input.length;
       const data = input.map((text) => {
         const h = createHash('sha256').update(`${model}\0${text}`).digest();
@@ -103,6 +120,9 @@ export async function withKbFixture(
       config,
       storage,
       embedded: () => texts,
+      requests: () => requests,
+      block: (phrase) => { blocked = phrase; },
+      log: () => lastLog,
       repo: (name, files) => {
         mkdirSync(join(ws, name), { recursive: true });
         for (const [rel, content] of Object.entries(files)) write(name, rel, content);
@@ -113,8 +133,9 @@ export async function withKbFixture(
       git,
       commit,
       index: async () => {
+        lastLog = [];
         await buildKBFromPath(project, ws, { config });
-        await embedFromPath(project, { config });
+        await embedFromPath(project, { config, onProgress: (line) => lastLog.push(line) });
         await invalidateRetriever(project);
       },
       rows: async () => {
