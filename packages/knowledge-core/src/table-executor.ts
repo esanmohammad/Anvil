@@ -34,12 +34,20 @@ export interface TableExecutor {
   countRows(): Promise<number>;
 }
 
+/** How a LocalExecutor runs specs. */
+export interface LocalExecutorOptions {
+  /** Vector queries use this distance type (a table with no vector index,
+   *  searched flat to match another table's index: the side index). */
+  distanceType?: string;
+}
+
 /** The LanceDB query for `spec` on `table` (a lancedb.Table), not yet run. */
-export async function buildQuery(table: any, spec: QuerySpec): Promise<any> {
+export async function buildQuery(table: any, spec: QuerySpec, opts?: LocalExecutorOptions): Promise<any> {
   let query: any;
   switch (spec.kind) {
     case 'vector':
       query = table.search(spec.vector).select(spec.select).limit(spec.limit).nprobes(spec.nprobes);
+      if (opts?.distanceType) query = query.distanceType(opts.distanceType);
       if (spec.refineFactor) query = query.refineFactor(spec.refineFactor);
       break;
     case 'fts':
@@ -68,14 +76,19 @@ export async function buildQuery(table: any, spec: QuerySpec): Promise<any> {
 
 /** Runs specs on a LanceDB table this process opened. */
 export class LocalExecutor implements TableExecutor {
-  constructor(private readonly table: any) {} // lancedb.Table
+  constructor(private readonly table: any, private readonly opts?: LocalExecutorOptions) {} // lancedb.Table
 
   async run(spec: QuerySpec): Promise<any[]> {
-    return (await buildQuery(this.table, spec)).toArray();
+    return (await buildQuery(this.table, spec, this.opts)).toArray();
   }
 
   async runArrow(spec: QuerySpec): Promise<Uint8Array> {
-    return arrowToIPC(await (await buildQuery(this.table, spec)).toArrow());
+    return arrowToIPC(await this.runTable(spec));
+  }
+
+  /** The result as the Arrow table LanceDB returns (`run` is its rows). */
+  async runTable(spec: QuerySpec): Promise<import('apache-arrow').Table> {
+    return (await buildQuery(this.table, spec, this.opts)).toArrow();
   }
 
   listIndices(): Promise<IndexInfo[]> {
@@ -84,6 +97,18 @@ export class LocalExecutor implements TableExecutor {
 
   countRows(): Promise<number> {
     return this.table.countRows();
+  }
+
+  /** Rows stored, deleted ones included (what a full-text index built over
+   *  the fragments counts in its statistics until deletions are compacted).
+   *  Lance gives fragment lengths only as min/max/integer mean: exact for one
+   *  or two fragments, else within numFragments / 2. */
+  async physicalRows(): Promise<number> {
+    const { numFragments: n, lengths: f } = (await this.table.stats()).fragmentStats;
+    if (n <= 0) return 0;
+    if (n === 1) return f.max;
+    if (n === 2) return f.min + f.max;
+    return Math.round(f.mean * n + (n - 1) / 2);
   }
 }
 

@@ -1,0 +1,14 @@
+zoekt/webserver/v1/query.proto and zoekt/webserver/v1/webserver.proto are
+copied unchanged from this fork of Zoekt:
+
+  https://github.com/sourcebot-dev/zoekt
+  commit 2566953f662a5d992da336725ec97d83c8e67718
+  files grpc/protos/zoekt/webserver/v1/{query,webserver}.proto
+
+Zoekt is licensed under the Apache License, Version 2.0 (LICENSE in this
+directory); copyright stays with its authors.
+
+They are the reference for the hand-written codec in ../proto.ts;
+src/__tests__/zoekt-proto.test.ts checks every field number it uses against
+them. ../languages-data.ts is generated from Zoekt's languages package and
+go-enry v2.9.1 (Apache-2.0), whose data come from github/linguist (MIT).

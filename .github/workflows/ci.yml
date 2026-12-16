@@ -78,6 +78,10 @@ jobs:
         run: npm -w @esankhan3/anvil-agent-core test
 
       - name: Test knowledge-core
+        # Side-index property tests at 10 random histories here; the full 300 run
+        # locally before pushing: npm -w @esankhan3/anvil-knowledge-core run test:property:full
+        env:
+          SIDE_SEEDS: 10
         run: npm -w @esankhan3/anvil-knowledge-core test
 
       - name: Test code-search-mcp

@@ -1,8 +1,11 @@
 import { rmSync } from 'node:fs';
+import { readFile, readdir, stat } from 'node:fs/promises';
+import { join, relative, sep } from 'node:path';
 import { createHash } from 'node:crypto';
 import type { CodeChunk, ScoredChunk } from '@esankhan3/anvil-knowledge-core';
 import type {
   VectorStorePort,
+  FileChunkRange,
   IvfPqIndexConfig,
   VectorIndexBuildResult,
   VectorIndexState,
@@ -55,6 +58,36 @@ const PLAIN_WORD = /\b(?:[a-z0-9_]+|[A-Z0-9_]+|[A-Z][a-z0-9_]+)\b/g;
  *  plain word counts once — in contextualizedContent — not once per column. */
 export function identifierParts(text: string): string {
   return splitIdentifiers(text.replace(PLAIN_WORD, ' ').replace(/[^A-Za-z0-9_]+/g, ' '));
+}
+
+/** The words of `text` as the full-text index tokenizes them: lowercased, split
+ *  on anything that is not a letter or digit, accents folded. */
+function indexWords(text: string): string[] {
+  return text.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+}
+
+const HAS_VOWEL = /[aeiouy]/;
+
+/** A key two inflections of one word share (`methods`/`method`,
+ *  `making`/`make`, `entries`/`entry`, `running`/`run`), a light version of
+ *  the English stemming the full-text index applies, so a row is not dropped
+ *  for holding a word in another inflection than the query's. Used only to
+ *  compare words, never shown. */
+export function wordKey(word: string): string {
+  let w = word;
+  if (w.length > 4 && (w.endsWith('sses') || w.endsWith('ies'))) w = w.slice(0, -2);
+  else if (w.length > 2 && w.endsWith('s') && !w.endsWith('ss') && !w.endsWith('us')) w = w.slice(0, -1);
+  for (const suffix of ['ing', 'ed']) {
+    if (w.endsWith(suffix) && HAS_VOWEL.test(w.slice(0, -suffix.length))) {
+      w = w.slice(0, -suffix.length);
+      if (/(at|bl|iz)$/.test(w)) w += 'e';
+      else if (/([^aeiouylsz])\1$/.test(w)) w = w.slice(0, -1);
+      break;
+    }
+  }
+  if (w.length > 3 && w.endsWith('y') && HAS_VOWEL.test(w.slice(0, -1))) w = `${w.slice(0, -1)}i`;
+  if (w.length > 3 && w.endsWith('e')) w = w.slice(0, -1);
+  return w;
 }
 
 /** SHA-256 (hex) of the text a chunk is embedded from — the key embedding
@@ -130,6 +163,81 @@ function rethrowUnavailable(err: unknown): void {
   if (err instanceof SearchUnavailableError) throw err;
 }
 
+/** What one `optimizeIndexes()` rewrote: dataset files present after and absent before. */
+export interface OptimizeStats {
+  rewroteFiles: number;
+  rewroteBytes: number;
+  totalBytes: number;
+  vectorIndexBytes: number;
+  /** Bytes of the rewritten files that belong to the vector index. */
+  rewroteVectorIndexBytes: number;
+}
+
+/** Index directories (`_indices/<uuid>/`) holding an `auxiliary.idx` are IVF vector indexes. */
+function vectorIndexDirs(files: Map<string, number>): Set<string> {
+  const dirs = new Set<string>();
+  for (const path of files.keys()) {
+    const parts = path.split('/');
+    if (parts[0] === '_indices' && parts.length >= 3 && parts[parts.length - 1] === 'auxiliary.idx') dirs.add(parts[1]);
+  }
+  return dirs;
+}
+
+export function optimizeStats(before: Map<string, number>, after: Map<string, number>): OptimizeStats {
+  const vecDirs = vectorIndexDirs(after);
+  const isVector = (path: string): boolean => {
+    const parts = path.split('/');
+    return parts[0] === '_indices' && vecDirs.has(parts[1]);
+  };
+  const stats: OptimizeStats = { rewroteFiles: 0, rewroteBytes: 0, totalBytes: 0, vectorIndexBytes: 0, rewroteVectorIndexBytes: 0 };
+  for (const [path, size] of after) {
+    stats.totalBytes += size;
+    const vector = isVector(path);
+    if (vector) stats.vectorIndexBytes += size;
+    if (!before.has(path)) {
+      stats.rewroteFiles++;
+      stats.rewroteBytes += size;
+      if (vector) stats.rewroteVectorIndexBytes += size;
+    }
+  }
+  return stats;
+}
+
+/** LanceDB 0.27.2 compaction target: fragments below this many rows are rewritten by every optimize(). */
+export const COMPACT_TARGET_ROWS = 1_048_576;
+
+/** An upper bound of the data bytes in fragments below COMPACT_TARGET_ROWS,
+ *  from `Table.stats()` (which has only row-count percentiles per fragment): at
+ *  least `big` fragments hold COMPACT_TARGET_ROWS rows or more, the rest of the
+ *  rows may be small. One fragment under the target (the usual case for a
+ *  mid-sized index): all the data. */
+export function smallFragmentBytes(st: {
+  totalBytes: number; numRows: number;
+  fragmentStats: { numFragments: number; lengths: { p25: number; p50: number; p75: number; p99: number; max: number } };
+}, hasDeletions = false): number {
+  const n = st.fragmentStats.numFragments;
+  const l = st.fragmentStats.lengths;
+  const T = COMPACT_TARGET_ROWS;
+  // Percentile p of the sorted lengths is sorted[floor(n * p)] (LanceDB's own indexing): everything from there up is at least as long.
+  const big = l.p25 >= T ? n - Math.floor(n / 4)
+    : l.p50 >= T ? n - Math.floor(n / 2)
+    : l.p75 >= T ? n - Math.floor((n * 3) / 4)
+    : l.p99 >= T ? n - Math.floor((n * 99) / 100)
+    : l.max >= T ? 1
+    : 0;
+  if (st.numRows <= 0) return 0;
+  const small = st.totalBytes * Math.min(1, Math.max(0, st.numRows - big * T) / st.numRows);
+  // Compaction also rewrites a fragment with more than 10 % deleted rows: allow for the largest one.
+  const largest = hasDeletions ? st.totalBytes * Math.min(1, l.max / st.numRows) : 0;
+  return Math.ceil(Math.min(st.totalBytes, small + largest));
+}
+
+export function formatOptimizeStats(s: OptimizeStats): string {
+  const gb = (b: number) => (b / 1024 ** 3).toFixed(3);
+  const pct = s.totalBytes > 0 ? (100 * s.rewroteBytes) / s.totalBytes : 0;
+  return `optimize rewrote ${s.rewroteFiles} files, ${gb(s.rewroteBytes)} GB of ${gb(s.totalBytes)} (${pct.toFixed(1)}%); vector index files ${gb(s.vectorIndexBytes)} GB; vector index rewritten ${gb(s.rewroteVectorIndexBytes)} GB`;
+}
+
 export class VectorStore implements VectorStorePort {
   private db: any; // lancedb.Connection
   private openedTable: any; // lancedb.Table
@@ -149,6 +257,13 @@ export class VectorStore implements VectorStorePort {
   /** Names of the table's indexes (FTS_INDEXES added since are absent on
    *  tables no upgraded writer has touched yet); resolved on first search. */
   private indexNames?: Promise<Set<string>>;
+  /** What the last optimizeIndexes() rewrote (null: not run, or the files could not be listed). */
+  lastOptimize: OptimizeStats | null = null;
+  /** Where optimizeIndexes() logs its rewrite line (default: stderr). */
+  logger?: (msg: string) => void;
+  /** The LanceDB table this store reads and writes: `chunks`, or the side
+   *  index's `chunks_side` (side-index/). */
+  private readonly tableName: string;
 
   /** `dbPath` is a local directory (default) or an object-store URI
    *  (`s3://bucket/prefix`). `storageOptions` carries the LanceDB/object_store
@@ -165,11 +280,13 @@ export class VectorStore implements VectorStorePort {
     storageOptions?: Record<string, string>,
     cacheBudget?: { indexCacheBytes: number; metadataCacheBytes: number },
     indexConfig?: IvfPqIndexConfig,
+    opts?: { tableName?: string },
   ) {
     this.dbPath = dbPath;
     this.storageOptions = storageOptions;
     this.cacheBudget = cacheBudget;
     this.indexConfig = indexConfig;
+    this.tableName = opts?.tableName ?? 'chunks';
   }
 
   /** A store whose read methods run through `executor` (e.g. on a table
@@ -238,7 +355,7 @@ export class VectorStore implements VectorStorePort {
       this.cacheBudget && lancedb.Session ? sharedSession(lancedb, this.cacheBudget) : undefined;
     this.db = await lancedb.connect(this.connectOptions());
     try {
-      this.table = await this.db.openTable('chunks');
+      this.table = await this.db.openTable(this.tableName);
       // A 0-byte fragment from a killed-mid-write often opens fine but throws on
       // the first read, not at openTable — so force a read when healing.
       if (opts?.healCorrupt) await this.table.query().limit(1).toArray();
@@ -337,6 +454,7 @@ export class VectorStore implements VectorStorePort {
       { col: 'entityName', kind: 'btree' },
       { col: 'id', kind: 'btree' },
       { col: 'contentHash', kind: 'btree' },
+      { col: 'language', kind: 'bitmap' },
     ];
     try {
       await this.ensureColumns();
@@ -346,9 +464,11 @@ export class VectorStore implements VectorStorePort {
       for (const { col, kind } of wanted) {
         if (indexed.has(col)) continue; // already built; appends folded by optimizeIndexes()
         try {
+          const t0 = Date.now();
           await this.table.createIndex(col, {
             config: kind === 'bitmap' ? lancedb.Index.bitmap() : lancedb.Index.btree(),
           });
+          console.error(`[knowledge-core] scalar index on ${col} built in ${Date.now() - t0} ms`);
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           console.error(`[knowledge-core] scalar index on ${col} skipped: ${msg.slice(0, 160)}`);
@@ -356,6 +476,71 @@ export class VectorStore implements VectorStorePort {
       }
     } catch {
       // listIndices unavailable — non-fatal; queries fall back to scans.
+    }
+  }
+
+  /** Files of the table's dataset directory: relative path to size in bytes.
+   *  null for a non-local store (`s3://`, …) or before the table exists. */
+  async datasetFiles(): Promise<Map<string, number> | null> {
+    if (!this.isLocal) return null;
+    const root = join(this.dbPath, 'chunks.lance');
+    const files = new Map<string, number>();
+    const walk = async (dir: string): Promise<void> => {
+      for (const entry of await readdir(dir, { withFileTypes: true })) {
+        const full = join(dir, entry.name);
+        if (entry.isDirectory()) await walk(full);
+        else if (entry.isFile()) {
+          try { files.set(relative(root, full).split(sep).join('/'), (await stat(full)).size); } catch { /* removed meanwhile */ }
+        }
+      }
+    };
+    try { await walk(root); } catch { return null; }
+    return files;
+  }
+
+  /** What an `optimize()` of this (main) table may write, for the fold-in
+   *  disk budget: the bytes of the indexes the CURRENT version references (not
+   *  the pinned pre-fold copy or retrain leftovers, which an optimize does not
+   *  copy) and an upper bound of the data bytes it rewrites (fragments below the
+   *  compaction target; with `hasDeletions` also the largest fragment, which
+   *  compaction rewrites past 10 % deleted rows). `dir` is where to measure free
+   *  space. null for a non-local store or no table. */
+  async optimizeFootprint(opts: { hasDeletions?: boolean } = {}): Promise<{ dir: string; indexBytes: number; smallFragmentBytes: number } | null> {
+    if (!this.table || !this.isLocal) return null;
+    const files = await this.datasetFiles();
+    if (!files) return null;
+    const live = await this.liveIndexDirs([...files.keys()]);
+    let indexBytes = 0;
+    for (const [path, size] of files) {
+      const [top, dir] = path.split('/');
+      if (top === '_indices' && (!live || live.has(dir))) indexBytes += size;
+    }
+    return { dir: this.dbPath, indexBytes, smallFragmentBytes: smallFragmentBytes(await this.table.stats(), !!opts.hasDeletions) };
+  }
+
+  /** The `_indices/<uuid>` directories the current version's manifest references
+   *  (its index metadata holds each index's uuid as 16 raw bytes: a directory is
+   *  live when those bytes occur in the manifest file; a delta index of an
+   *  optimize counts too). null when the manifest cannot be read: callers then
+   *  count every directory, an upper bound. */
+  private async liveIndexDirs(paths: string[]): Promise<Set<string> | null> {
+    try {
+      const version = BigInt(await this.table.version());
+      const root = join(this.dbPath, 'chunks.lance', '_versions');
+      let manifest: Buffer | null = null;
+      for (const name of [`${(2n ** 64n - 1n) - version}.manifest`, `${version}.manifest`]) {
+        manifest = await readFile(join(root, name)).catch(() => null);
+        if (manifest) break;
+      }
+      if (!manifest) return null;
+      const live = new Set<string>();
+      for (const dir of new Set(paths.filter((p) => p.startsWith('_indices/')).map((p) => p.split('/')[1]))) {
+        const hex = dir.replace(/-/g, '');
+        if (!/^[0-9a-f]{32}$/i.test(hex) || manifest.includes(Buffer.from(hex, 'hex'))) live.add(dir); // not a uuid: counted
+      }
+      return live;
+    } catch {
+      return null;
     }
   }
 
@@ -377,9 +562,11 @@ export class VectorStore implements VectorStorePort {
    *  compact fragments). Run on the write path AFTER an incremental embed so the
    *  unindexed tail doesn't grow across reindexes and drag scans back in. Work is
    *  proportional to the NEW data, not the whole table. Non-fatal. */
-  async optimizeIndexes(): Promise<void> {
+  async optimizeIndexes(opts?: { cleanupOlderThan?: Date }): Promise<void> {
     if (!this.table) return;
+    this.lastOptimize = null;
     try {
+      const before = await this.datasetFiles().catch(() => null);
       // Also prune old dataset versions: Lance is MVCC and optimize() alone
       // keeps every version, so a 6h reindex cycle grows the bucket forever
       // (measured: +50-100% of dataset size per cycle; each optimize also
@@ -388,7 +575,12 @@ export class VectorStore implements VectorStorePort {
       // broadcast) so an in-flight reader never loses the version it has open;
       // an hour is far past it.
       const hours = Number(process.env.CODE_SEARCH_LANCE_RETENTION_HOURS) || 1;
-      await this.table.optimize({ cleanupOlderThan: new Date(Date.now() - hours * 3_600_000) });
+      await this.table.optimize({ cleanupOlderThan: opts?.cleanupOlderThan ?? new Date(Date.now() - hours * 3_600_000) });
+      const after = before ? await this.datasetFiles().catch(() => null) : null;
+      if (before && after) {
+        this.lastOptimize = optimizeStats(before, after);
+        (this.logger ?? ((m: string) => console.error(`[knowledge-core] ${m}`)))(formatOptimizeStats(this.lastOptimize));
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       console.error(`[knowledge-core] index optimize skipped: ${msg.slice(0, 160)}`);
@@ -492,28 +684,10 @@ export class VectorStore implements VectorStorePort {
   /** Insert or replace chunks with embeddings */
   async upsertChunks(chunks: Array<CodeChunk & { embedding: number[] }>): Promise<void> {
     // Map chunks to flat row objects for LanceDB
-    const rows = chunks.map((c) => ({
-      id: c.id,
-      vector: c.embedding, // LanceDB uses 'vector' field for embeddings
-      content: c.content,
-      contextualizedContent: c.contextualizedContent,
-      contentSplit: identifierParts(c.contextualizedContent),
-      contentHash: contentHash(c.contextualizedContent),
-      contextPrefix: c.contextPrefix,
-      filePath: c.filePath,
-      repoName: c.repoName,
-      project: c.project,
-      entityType: c.entityType,
-      entityName: c.entityName ?? '',
-      parentEntity: c.parentEntity ?? '',
-      language: c.language,
-      startLine: c.startLine,
-      endLine: c.endLine,
-      tokens: c.tokens,
-    }));
+    const rows = chunks.map(chunkToRow);
 
     if (!this.table) {
-      this.table = await this.db.createTable('chunks', rows, { mode: 'overwrite' });
+      this.table = await this.db.createTable(this.tableName, rows, { mode: 'overwrite' });
     } else {
       await this.ensureColumns();
       // Replace rows with the given ids, keep everything else.
@@ -601,11 +775,53 @@ export class VectorStore implements VectorStorePort {
         // by parts only where all of them occur — `getUserById` reaches
         // `getUserByIdOrThrow`, not every row with a `get…` and an `…Id`.
         const single = !/\s/.test(queryText.trim());
+        // LanceDB ignores the AND of that match on an index built across
+        // several runs (one table: 7 rows for a two-part identifier, 1 true),
+        // so every part is required here: rows lacking one are dropped. A part
+        // a row does not hold word for word is decided by the index itself (a
+        // MatchQuery of that part on those rows), so its stemming (connection
+        // ~ connect) applies, not ours. The query is unchanged unless a row was
+        // dropped from a full page; then it is repeated with more rows, so the
+        // true rows that ranked below the leaked ones are found, and cut to `limit`.
+        const parts = single ? [...new Set(indexWords(splitQuery))] : [];
+        const strict = parts.length > 1;
+        const matchRows = (n: number): Promise<any[]> => this.executor!.run({
+          kind: 'match', text: splitQuery, column: 'contentSplit', and: single, select: FTS_COLUMNS, limit: n, where: filter,
+        });
+        let partCheckWarned = false;
+        const holdingAll = async (rows: any[]): Promise<any[]> => {
+          // A part the row holds literally is held as the index sees it (same
+          // tokenizer, same stem on both sides): only a part it lacks
+          // literally goes to the index, one query per part on those rows.
+          const literal = rows.map((r) => new Set(indexWords(identifierParts(String(r.contextualizedContent ?? '')))));
+          const lacking = parts.map((part) => rows.filter((_, i) => !literal[i].has(part)));
+          const holders = await Promise.all(lacking.map(async (rs, k) => {
+            if (rs.length === 0) return new Set<string>();
+            const where = `id IN (${rs.map((r) => `'${String(r.id).replace(/'/g, "''")}'`).join(',')})`;
+            try {
+              const hits = await this.executor!.run({ kind: 'match', text: parts[k], column: 'contentSplit', select: ['id', '_score'], limit: rs.length, where });
+              return new Set<string>(hits.map((r: any) => r.id));
+            } catch (err) {
+              rethrowUnavailable(err);
+              // Fall back to the unchecked behaviour for these rows: held.
+              if (!partCheckWarned) { partCheckWarned = true; console.error(`[knowledge-core] keyword AND check skipped for a part: ${(err instanceof Error ? err.message : String(err)).slice(0, 160)}`); }
+              return new Set<string>(rs.map((r: any) => r.id));
+            }
+          }));
+          return rows.filter((r, i) => parts.every((_, k) => literal[i].has(parts[k]) || holders[k].has(r.id)));
+        };
         const [a, b] = await Promise.all([
           original,
-          this.executor.run({
-            kind: 'match', text: splitQuery, column: 'contentSplit', and: single, select: FTS_COLUMNS, limit, where: filter,
-          }),
+          (async (): Promise<any[]> => {
+            let rows = await matchRows(limit);
+            if (!strict) return rows;
+            let kept = await holdingAll(rows);
+            if (kept.length < rows.length && rows.length >= limit) {
+              rows = await matchRows(limit * SPLIT_OVERFETCH);
+              kept = await holdingAll(rows);
+            }
+            return kept.slice(0, limit);
+          })(),
         ]);
         const byId = new Map<string, { row: any; score: number }>();
         for (const r of [...a, ...b]) {
@@ -758,6 +974,7 @@ export class VectorStore implements VectorStorePort {
    *  Returns ScoredChunks with a fixed graph-expansion score. */
   async getChunksByEntity(
     lookups: Array<{ repoName: string; filePath: string; entityName?: string }>,
+    filter?: string,
   ): Promise<ScoredChunk[]> {
     const executor = this.executor;
     if (!executor || lookups.length === 0) return [];
@@ -785,7 +1002,7 @@ export class VectorStore implements VectorStorePort {
       const perBatch = await Promise.all(
         // The scalar indexes on repoName/filePath/entityName make each an
         // indexed lookup.
-        batches.map((batch) => executor.run({ kind: 'scan', where: batch, select: CHUNK_COLUMNS, limit: batchSize * 2 })),
+        batches.map((batch) => executor.run({ kind: 'scan', where: filter ? `(${batch}) AND (${filter})` : batch, select: CHUNK_COLUMNS, limit: batchSize * 2 })),
       );
       return perBatch.flat().map((r: any) => ({
         chunk: rowToChunk(r),
@@ -796,6 +1013,44 @@ export class VectorStore implements VectorStorePort {
       rethrowUnavailable(err);
       return [];
     }
+  }
+
+  /** Range and symbol of every chunk of the given files. Exact (repo, path)
+   *  pairs only: the SQL IN-lists over-select, the pairs are kept in JS. */
+  async fileChunkRanges(files: Array<{ repoName: string; filePath: string }>): Promise<FileChunkRange[]> {
+    const executor = this.executor;
+    if (!executor || files.length === 0) return [];
+    const esc = (s: string) => `'${s.replace(/'/g, "''")}'`;
+    const pairs = new Map<string, { repoName: string; filePath: string }>();
+    for (const f of files) pairs.set(`${f.repoName}\u0000${f.filePath}`, f);
+    const unique = [...pairs.values()];
+    const select = ['repoName', 'filePath', 'startLine', 'endLine', 'entityName', 'parentEntity', 'entityType'];
+    const out: FileChunkRange[] = [];
+    try {
+      for (let i = 0; i < unique.length; i += 100) {
+        const batch = unique.slice(i, i + 100);
+        const repos = [...new Set(batch.map((f) => f.repoName))].map(esc).join(',');
+        const paths = [...new Set(batch.map((f) => f.filePath))].map(esc).join(',');
+        const rows = await executor.run({ kind: 'scan', where: `repoName IN (${repos}) AND filePath IN (${paths})`, select });
+        const wanted = new Set(batch.map((f) => `${f.repoName}\u0000${f.filePath}`));
+        for (const r of rows) {
+          if (!wanted.has(`${r.repoName}\u0000${r.filePath}`)) continue;
+          out.push({
+            repoName: r.repoName,
+            filePath: r.filePath,
+            startLine: r.startLine,
+            endLine: r.endLine,
+            entityName: r.entityName ?? '',
+            parentEntity: r.parentEntity ?? '',
+            entityType: r.entityType ?? '',
+          });
+        }
+      }
+    } catch (err) {
+      rethrowUnavailable(err);
+      throw err;
+    }
+    return out;
   }
 
   /** Get all chunks for a specific file in a repo (for incremental comparison) */
@@ -942,33 +1197,47 @@ export class VectorStore implements VectorStorePort {
     }
   }
 
+  /** The LanceDB table itself, for the side index's write path (versions,
+   *  checkout/restore, deletes whose errors must surface). Write path only;
+   *  undefined until the table exists. */
+  rawTable(): any {
+    return this.table;
+  }
+
+  /** A new handle on this store's table, checked out at `version`: a fixed
+   *  snapshot later writes don't change. Write path only. */
+  async openTableAt(version: number): Promise<any> {
+    if (this.executorOnly) throw executorOnlyError();
+    const t = await this.db.openTable(this.tableName);
+    await t.checkout(version);
+    return t;
+  }
+
+  /** Create this store's table empty with `schema` (an existing one is
+   *  replaced). Write path only. */
+  async createEmptyTable(schema: unknown): Promise<void> {
+    if (this.executorOnly) throw executorOnlyError();
+    this.table = await this.db.createEmptyTable(this.tableName, schema, { mode: 'overwrite' });
+    this.indexNames = undefined;
+    this.columnsEnsured = false;
+  }
+
+  /** Drop this store's table if it exists. Write path only. */
+  async dropTable(): Promise<void> {
+    if (this.executorOnly) throw executorOnlyError();
+    if ((await this.db.tableNames()).includes(this.tableName)) await this.db.dropTable(this.tableName);
+    this.table = undefined;
+  }
+
   /** Add chunks without deleting existing project data (for incremental updates).
    *  Pass { skipIndex: true } to skip the ensureFtsIndex() check; the caller
    *  must then call it once after the final batch. */
   async addChunks(chunks: Array<CodeChunk & { embedding: number[] }>, opts?: { skipIndex?: boolean }): Promise<void> {
     if (chunks.length === 0) return;
-    const rows = chunks.map((c) => ({
-      id: c.id,
-      vector: c.embedding,
-      content: c.content,
-      contextualizedContent: c.contextualizedContent,
-      contentSplit: identifierParts(c.contextualizedContent),
-      contentHash: contentHash(c.contextualizedContent),
-      contextPrefix: c.contextPrefix,
-      filePath: c.filePath,
-      repoName: c.repoName,
-      project: c.project,
-      entityType: c.entityType,
-      entityName: c.entityName ?? '',
-      parentEntity: c.parentEntity ?? '',
-      language: c.language,
-      startLine: c.startLine,
-      endLine: c.endLine,
-      tokens: c.tokens,
-    }));
+    const rows = chunks.map(chunkToRow);
 
     if (!this.table) {
-      this.table = await this.db.createTable('chunks', rows, { mode: 'overwrite' });
+      this.table = await this.db.createTable(this.tableName, rows, { mode: 'overwrite' });
     } else {
       await this.ensureColumns();
       await this.table.add(rows);
@@ -990,16 +1259,42 @@ function fileRowsFilter(project: string, repoName: string, filePaths: string[]):
   return `project = '${esc(project)}' AND repoName = '${esc(repoName)}' AND filePath IN (${files})`;
 }
 
+/** The row LanceDB stores for an embedded chunk (`vector` = its embedding). */
+export function chunkToRow(c: CodeChunk & { embedding: number[] }) {
+  return {
+    id: c.id,
+    vector: c.embedding, // LanceDB uses 'vector' field for embeddings
+    content: c.content,
+    contextualizedContent: c.contextualizedContent,
+    contentSplit: identifierParts(c.contextualizedContent),
+    contentHash: contentHash(c.contextualizedContent),
+    contextPrefix: c.contextPrefix,
+    filePath: c.filePath,
+    repoName: c.repoName,
+    project: c.project,
+    entityType: c.entityType,
+    entityName: c.entityName ?? '',
+    parentEntity: c.parentEntity ?? '',
+    language: c.language,
+    startLine: c.startLine,
+    endLine: c.endLine,
+    tokens: c.tokens,
+  };
+}
+
 /** The columns rowToChunk reads: what a search fetches — not the vector or
  *  the derived columns (5–11% of a query's CPU at 1M rows). */
-const CHUNK_COLUMNS = [
+export const CHUNK_COLUMNS = [
   'id', 'filePath', 'repoName', 'project', 'startLine', 'endLine', 'content', 'contextPrefix',
   'contextualizedContent', 'language', 'entityType', 'entityName', 'parentEntity', 'tokens',
 ];
 /** Full-text searches name their score column too (omitting it is deprecated). */
 const FTS_COLUMNS = [...CHUNK_COLUMNS, '_score'];
+/** fullTextSearch repeats the contentSplit match with this many times `limit`
+ *  when it dropped rows that lack a part of a multi-part identifier. */
+const SPLIT_OVERFETCH = 4;
 
-function rowToChunk(row: any): CodeChunk {
+export function rowToChunk(row: any): CodeChunk {
   return {
     id: row.id,
     filePath: row.filePath,

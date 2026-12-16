@@ -328,6 +328,30 @@ describe('SqliteGraphStore — fuzzy name matching is index-backed', () => {
   });
 });
 
+describe('SqliteGraphStore — nodesInFiles', () => {
+  it('reads the key range of the file, not every node of the repo (idx_nodes_repo)', async () => {
+    const store = (await buildSqlite(join(root, 'nif'))) as unknown as { db: any; nodesInFiles(r: string, f: string[], e?: string): string[]; close(): void };
+    const seen: Array<{ sql: string; params: unknown[] }> = [];
+    const prepare = store.db.prepare.bind(store.db);
+    store.db.prepare = (sql: string) => {
+      const stmt = prepare(sql);
+      const all = stmt.all.bind(stmt);
+      stmt.all = (...params: unknown[]) => { seen.push({ sql, params }); return all(...params); };
+      return stmt;
+    };
+    // In the order the nodes were written, as the scan of the repo's nodes gave them (not in key order).
+    assert.deepEqual(store.nodesInFiles('orders', ['src/server.ts']), [
+      'orders::src/server.ts', 'orders::src/server.ts::getOrderById', 'orders::src/server.ts::get_order', 'orders::src/server.ts::getXorder',
+      'orders::src/server.ts::Handler', 'orders::src/server.ts::handler', 'orders::src/server.ts::/api/orders/:param', 'orders::src/server.ts::order-created',
+    ]);
+    assert.equal(seen.length, 1);
+    const plan = prepare(`EXPLAIN QUERY PLAN ${seen[0].sql}`).all(...seen[0].params).map((r: any) => String(r.detail)).join(' | ');
+    assert.ok(!plan.includes('idx_nodes_repo'), `scans the repo index: ${plan}`);
+    assert.ok(plan.includes('sqlite_autoindex_nodes_1'), `does not use the key index: ${plan}`);
+    store.close();
+  });
+});
+
 describe('SqliteGraphStore — files written before evidence was stored', () => {
   it('still reads edges (evidence absent)', async () => {
     const dir = join(root, 'old');

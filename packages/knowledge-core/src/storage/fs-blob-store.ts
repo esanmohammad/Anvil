@@ -21,6 +21,7 @@ import {
   readdirSync,
   statSync,
   renameSync,
+  fsyncSync,
 } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { join, dirname, posix, sep } from 'node:path';
@@ -70,6 +71,27 @@ export class FsBlobStore implements BlobStorePort {
     const abs = this.resolve(key);
     this.ensureParent(abs);
     writeFileSync(abs, JSON.stringify(value, null, 2), 'utf-8');
+  }
+
+  /** putJson that never leaves a partly written blob: written to `<key>.tmp`,
+   *  fsynced, then renamed over the key (and the directory fsynced), so a
+   *  reader or a crash sees the old value or the new one. `beforeRename` runs
+   *  between the fsync and the rename (crash injection in tests). */
+  async putJsonAtomic(key: string, value: unknown, opts?: { beforeRename?: () => void | Promise<void> }): Promise<void> {
+    const abs = this.resolve(key);
+    this.ensureParent(abs);
+    const tmp = `${abs}.tmp`;
+    const fd = openSync(tmp, 'w');
+    try {
+      writeSync(fd, JSON.stringify(value, null, 2));
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    await opts?.beforeRename?.();
+    renameSync(tmp, abs);
+    const dir = openSync(dirname(abs), 'r');
+    try { fsyncSync(dir); } finally { closeSync(dir); }
   }
 
   async getText(key: string): Promise<string | null> {

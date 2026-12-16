@@ -25,7 +25,7 @@ function deprecatedEnv(key: string): string | undefined {
     process.stderr.write(
       `[knowledge-core] DEPRECATED: ${key} read from process.env. ` +
       `Pass via config.retrieval.reranker.{apiKey,baseUrl,model} instead. ` +
-      `Library env reads will be removed in 1.0.\n`,
+      `Library env reads will be removed in a future major release.\n`,
     );
   }
   return v;

@@ -13,7 +13,7 @@
 
 import { connect, type Socket } from 'node:net';
 import { encodeQuerySpec, rowsFromIPC, type IndexInfo, type QuerySpec, type TableExecutor } from '../table-executor.js';
-import { FrameDecoder, REQUEST_TIMEOUT_MS, encodeFrame, type ReplyHeader, type RequestHeader } from './protocol.js';
+import { FrameDecoder, REQUEST_TIMEOUT_MS, SNAPSHOT_GONE, encodeFrame, type ReplyHeader, type RequestHeader } from './protocol.js';
 
 /** The error a search sees when the host can't be reached, or doesn't
  *  answer, in time. VectorStore's reads let it through: it must not read as
@@ -21,6 +21,17 @@ import { FrameDecoder, REQUEST_TIMEOUT_MS, encodeFrame, type ReplyHeader, type R
 export class SearchUnavailableError extends Error {
   constructor(detail: string) {
     super(`search temporarily unavailable (${detail})`);
+  }
+}
+
+/** The side-index snapshot a read was pinned to is gone: the
+ *  host dropped it, or its files were cleaned up. Rebinding the
+ *  reader to the current generation and running the whole search again is
+ *  the cure, never resending the request. A SearchUnavailableError, so no
+ *  read turns it into "nothing found". */
+export class SnapshotGoneError extends SearchUnavailableError {
+  constructor(readonly generation: number | undefined, detail = SNAPSHOT_GONE) {
+    super(`${detail}${generation === undefined ? '' : ` (generation ${generation})`}`);
   }
 }
 
@@ -82,6 +93,7 @@ export class SearchHostClient {
       socket.write(bytes);
     });
     if (!reply.header.ok) {
+      if (reply.header.error === SNAPSHOT_GONE) throw new SnapshotGoneError(header.snapshot);
       const message = `search host: ${reply.header.error ?? 'request failed'}`;
       throw reply.header.retryable ? new RetryableError(message) : new Error(message);
     }
@@ -177,9 +189,15 @@ export function searchHostClient(socketPath: string): SearchHostClient {
   return client;
 }
 
-/** Runs a project's table reads on the search host. */
+/** Runs a project's table reads on the search host; with `snapshot` (side
+ *  index), every request reads that generation. */
 export class RemoteExecutor implements TableExecutor {
-  constructor(private readonly client: SearchHostClient, private readonly project: string) {}
+  constructor(private readonly client: SearchHostClient, private readonly project: string, private readonly snapshot?: number) {}
+
+  /** The request header fields every op of this executor carries. */
+  private get target(): { project: string; snapshot?: number } {
+    return this.snapshot === undefined ? { project: this.project } : { project: this.project, snapshot: this.snapshot };
+  }
 
   async run(spec: QuerySpec): Promise<any[]> {
     const { header, body } = await this.runReply(spec);
@@ -194,18 +212,18 @@ export class RemoteExecutor implements TableExecutor {
 
   private runReply(spec: QuerySpec) {
     const { spec: wire, body } = encodeQuerySpec(spec);
-    return this.client.request({ op: 'run', project: this.project, spec: wire }, body);
+    return this.client.request({ op: 'run', ...this.target, spec: wire }, body);
   }
 
   async listIndices(): Promise<IndexInfo[]> {
-    const { header } = await this.client.request({ op: 'listIndices', project: this.project });
+    const { header } = await this.client.request({ op: 'listIndices', ...this.target });
     return header.noTable ? [] : (header.result as IndexInfo[]);
   }
 
   /** Throws while the host has no table, so getStats() is null as for a
    *  store with no table. */
   async countRows(): Promise<number> {
-    const { header } = await this.client.request({ op: 'countRows', project: this.project });
+    const { header } = await this.client.request({ op: 'countRows', ...this.target });
     if (header.noTable) throw new Error(`search host: project "${this.project}" has no table`);
     return header.result as number;
   }

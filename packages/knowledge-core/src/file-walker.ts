@@ -14,11 +14,22 @@ import { join, extname } from 'node:path';
 
 export const SOURCE_EXTENSIONS = new Set([
   '.ts', '.tsx', '.js', '.jsx', '.py', '.go', '.rs', '.java', '.php',
+  // ES/CommonJS module variants: same languages, previously invisible to search_semantic / search_exact
+  '.mjs', '.cjs', '.mts', '.cts',
   // Infra/config formats — chunked as whole-file module chunks (no boundary
   // patterns). Without these, deployment/IaC repos (Dockerfile, shell, yaml,
   // terraform) are entirely invisible to search.
   '.sh', '.bash', '.yaml', '.yml', '.tf', '.hcl', '.toml',
 ]);
+
+/** Version of the set of indexable files (SOURCE_EXTENSIONS, SOURCE_FILENAMES,
+ *  isSourceFile). Bump it whenever that eligibility widens or narrows: a repo
+ *  whose index_meta records another version (absent = 1) gets one full walk on
+ *  its next update, since neither the unchanged-repo skip nor the git-diff path
+ *  would ever visit an unedited file that just became (in)eligible. The walk's
+ *  content-hash cache keeps unchanged files from being re-chunked or re-embedded.
+ *  v2: .mjs/.cjs/.mts/.cts. */
+export const SOURCE_SET_VERSION = 2;
 
 // Extensionless infra files matched by name (Dockerfile.prod-style variants too).
 export const SOURCE_FILENAMES = new Set(['Dockerfile', 'Makefile', 'Jenkinsfile']);
@@ -44,9 +55,13 @@ export function langFromExt(ext: string): string {
   switch (ext) {
     case '.ts':
     case '.tsx':
+    case '.mts':
+    case '.cts':
       return 'typescript';
     case '.js':
     case '.jsx':
+    case '.mjs':
+    case '.cjs':
       return 'javascript';
     case '.py':
       return 'python';

@@ -14,6 +14,7 @@ import type { VectorStorePort, GraphStorePort } from '@esankhan3/anvil-knowledge
 import type { Reranker } from '@esankhan3/anvil-knowledge-core';
 import type { QueryRouter } from '@esankhan3/anvil-knowledge-core';
 import { classifyQuery } from '@esankhan3/anvil-knowledge-core';
+import { SearchUnavailableError, SnapshotGoneError } from './search-host/client.js';
 
 export type RetrievalMode = 'vector' | 'bm25' | 'vector+bm25' | 'vector+graph' | 'vector+bm25+graph';
 
@@ -89,9 +90,30 @@ function toRepoArray(v: unknown): string[] {
   return [];
 }
 
+/** Side index on: the one generation a retriever reads. */
+export interface RetrieverSnapshot {
+  generation: number;
+  /** repo → the commit that generation's rows were built from. */
+  commits: Record<string, string>;
+  /** A retriever on the current generation, after this one's was dropped. */
+  rebind(): Promise<HybridRetriever>;
+}
+
+export interface RetrieveOptions {
+  repos?: string[];
+  repoFilter?: string[];
+  maxChunks?: number;
+  maxTokens?: number;
+  mode?: RetrievalMode;
+  /** SQL predicate ANDed with the repo filter. */
+  filter?: string;
+}
+
 export class HybridRetriever {
   // Expose for testing/debugging
   readonly vectorStore: VectorStorePort;
+  /** Set when the side index is on and the store reads one snapshot. */
+  snapshot?: RetrieverSnapshot;
   readonly embedder: EmbeddingProvider;
   // System graph is read through the SQLite-backed GraphStore (bounded slice
   // queries) — NOT an in-memory graphology graph. At org scale the graphology
@@ -122,16 +144,24 @@ export class HybridRetriever {
     try { this.graphStore?.close(); } catch { /* already closed */ }
   }
 
-  async retrieve(
-    query: string,
-    opts?: {
-      repos?: string[];
-      repoFilter?: string[];
-      maxChunks?: number;
-      maxTokens?: number;
-      mode?: RetrievalMode;
-    },
-  ): Promise<RetrievalResult> {
+  async retrieve(query: string, opts?: RetrieveOptions): Promise<RetrievalResult> {
+    try {
+      return await this.retrieveOnce(query, opts);
+    } catch (err) {
+      // The snapshot was dropped mid-call: the whole call again on the
+      // current generation, once.
+      if (!(err instanceof SnapshotGoneError) || !this.snapshot) throw err;
+      const next = await this.snapshot.rebind();
+      try {
+        return await next.retrieveOnce(query, opts);
+      } catch (again) {
+        if (again instanceof SnapshotGoneError) throw new SearchUnavailableError('the index snapshot changed twice during the search');
+        throw again;
+      }
+    }
+  }
+
+  private async retrieveOnce(query: string, opts?: RetrieveOptions): Promise<RetrievalResult> {
     const maxChunks = opts?.maxChunks ?? this.config.maxChunks;
     const maxTokens = opts?.maxTokens ?? this.config.maxTokens;
     const mode = opts?.mode ?? 'vector+bm25+graph';
@@ -160,9 +190,10 @@ export class HybridRetriever {
         // Routing failed — search all repos
       }
     }
-    const filter = filterRepos.length > 0
+    const repoClause = filterRepos.length > 0
       ? `repoName IN (${filterRepos.map((r) => `'${r.replace(/'/g, "''")}'`).join(',')})`
       : undefined;
+    const filter = repoClause && opts?.filter ? `(${repoClause}) AND (${opts.filter})` : repoClause ?? opts?.filter;
 
     // ---------------------------------------------------------------
     // Phase 1 — Parallel retrieval (fetch 50 from each)
@@ -291,7 +322,7 @@ export class HybridRetriever {
             return { repoName: parts[0], filePath: parts.slice(1).join('::') };
           });
 
-          astChunks = await this.vectorStore.getChunksByEntity(lookups);
+          astChunks = await this.vectorStore.getChunksByEntity(lookups, filter);
         }
       }
     }

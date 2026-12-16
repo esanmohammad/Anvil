@@ -20,7 +20,7 @@ function deprecatedEnv(key: string): string | undefined {
     process.stderr.write(
       `[knowledge-core] DEPRECATED: ${key} read from process.env. ` +
       `Pass via config.embedding.apiKey / .baseUrl / .ollamaHost instead. ` +
-      `Library env reads will be removed in 1.0.\n`,
+      `Library env reads will be removed in a future major release.\n`,
     );
   }
   return v;
@@ -59,8 +59,8 @@ function isRetryableNetworkError(err: unknown): boolean {
   );
 }
 
-/** The provider refused the request's content as blocked: the Brevo LiteLLM
- *  gateway's guardrails, which source code trips with SQL-injection tests and
+/** The provider refused the request's content as blocked: an LLM gateway's
+ *  content guardrails (e.g. a LiteLLM proxy), which source code trips with SQL-injection tests and
  *  jailbreak test strings, answer HTTP 500 "Content blocked: …". The same input
  *  is refused every time, so it is never retried; see embedSkippingBlocked. */
 export class EmbeddingContentBlockedError extends Error {

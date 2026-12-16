@@ -1,6 +1,6 @@
 {
   "name": "@esankhan3/anvil-knowledge-core",
-  "version": "0.4.20",
+  "version": "1.0.0",
   "description": "Shared knowledge stack (chunking, AST, embedders, vector store, hybrid retrieval) for cli + code-search-mcp.",
   "type": "module",
   "license": "MIT",
@@ -22,7 +22,8 @@
   "scripts": {
     "build": "tsc -b",
     "dev": "tsc -b --watch",
-    "test": "tsc -b && node --test dist/__tests__/*.test.js"
+    "test": "tsc -b && node --test dist/__tests__/*.test.js",
+    "test:property:full": "sh scripts/test-property-batches.sh"
   },
   "dependencies": {
     "@esankhan3/anvil-agent-core": "^0.5.4",
@@ -32,7 +33,7 @@
     "graphology-communities-louvain": "2.0.2",
     "graphology-metrics": "2.4.0",
     "graphology-types": "0.24.8",
-        "web-tree-sitter": "0.26.8",
+    "web-tree-sitter": "0.26.8",
     "@vscode/tree-sitter-wasm": "0.3.1"
   },
   "optionalDependencies": {

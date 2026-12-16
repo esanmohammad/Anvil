@@ -23,6 +23,11 @@ import { registerSearchTools, handleSearchTool } from './tools/search.js';
 import { registerGraphTools, handleGraphTool } from './tools/graph.js';
 import { registerProfileTools, handleProfileTool } from './tools/profile.js';
 import { registerIndexTools, handleIndexTool } from './tools/index-tools';
+import { registerFileTools, handleFileTool, localRefStore } from './tools/files.js';
+import { registerGrepTools, handleGrepTool } from './tools/grep.js';
+import { registerCommitTools, handleCommitTool } from './tools/commits.js';
+import { serveGrepPool } from './grep-pool.js';
+import { serveRefPool } from './ref-pool.js';
 import { registerResources, registerResourceTemplates, handleResource } from './resources/resources';
 import {
   getBlobStore,
@@ -30,6 +35,9 @@ import {
   indexFromPath,
   invalidateRetriever,
   refreshRetriever,
+  sideIndexFoldDue,
+  sideIndexOn,
+  sideIndexStatus,
   KnowledgeIndexer,
   type KnowledgeConfig,
   type SearchHostStats,
@@ -42,27 +50,20 @@ import { localRateHit, localRateLimiter, type RateDecision, type RateLimiter } f
 import { ProjectRegistry, projectAccessAllowed, projectQuotaKey } from './projects/registry.js';
 import { metrics, searchHostGauges } from './observability/metrics.js';
 import { getComponentLogger } from './observability/logger.js';
+import { quarantinedOrNull } from './tools/quarantine.js';
 import type { IndexChildMessage, IndexChildRun } from './index-child.js';
 import type { PrimaryToSearchHost, SearchHostToPrimary } from './search-host.js';
+import { githubClient, githubCredentials } from './github/shared.js';
+import { MergePoller, mirrorPollerMetrics, pollerMetricsText } from './fresh/poller.js';
+import { IndexScheduler, schedulerSettings } from './fresh/scheduler.js';
+import { gcVersions, FRESH_LIMITS } from './fresh/clone-versions.js';
+import { DEFAULT_ZOEKT_ADDR } from './zoekt/index.js';
+import { newIndexingState, parseRunSummary, recordRunFailure, recordRunSuccess, type IndexingState, type RunSummary } from './index-status.js';
 
 const log = getComponentLogger('code-search-mcp');
 
-// State shared across tools
-export interface IndexingState {
-  status: 'idle' | 'indexing' | 'error';
-  phase: string | null;       // current phase: profiling, chunking, embedding, etc.
-  message: string | null;     // latest progress message
-  percent: number;            // 0-100
-  startedAt: number | null;   // epoch ms when current indexing started
-  error: string | null;       // last error message
-  lastSuccess: string | null; // ISO timestamp of last successful index
-  lastDurationMs: number;     // duration of last successful index
-  history: Array<{            // recent indexing events (last 50)
-    timestamp: string;
-    type: 'start' | 'progress' | 'complete' | 'error';
-    message: string;
-  }>;
-}
+// State shared across tools (IndexingState and its JSON shape: index-status.ts)
+export type { IndexingState };
 
 export interface ServerContext {
   projectName: string;
@@ -74,6 +75,8 @@ export interface ServerContext {
   workers?: WorkerMemory[];
   /** Cluster worker with a search host: its state, from the primary. */
   searchHost?: SearchHostState;
+  /** Cluster worker: the merge poller's state, from the primary (absent when it is off). */
+  freshness?: Record<string, unknown>;
 }
 
 /** The search host as the primary supervises it. */
@@ -107,13 +110,16 @@ function createMcpServerInstance(ctx: ServerContext) {
     ...registerGraphTools(),
     ...registerProfileTools(),
     ...registerIndexTools(),
+    ...registerFileTools(),
+    ...registerGrepTools(),
+    ...registerCommitTools(),
   ];
 
   server.setRequestHandler('tools/list', async () => ({
     tools: allTools,
   }));
 
-  server.setRequestHandler('tools/call', async (request) => {
+  server.setRequestHandler('tools/call', async (request, reqCtx) => {
     const name = request.params.name;
     const args = (request.params.arguments ?? {}) as Record<string, unknown>;
 
@@ -128,6 +134,18 @@ function createMcpServerInstance(ctx: ServerContext) {
 
     const indexResult = await handleIndexTool(name, args, ctx);
     if (indexResult) return indexResult;
+
+    // The client's cancel or disconnect (the SDK aborts this signal when the
+    // HTTP request closes) stops a file read or a grep, queued or running.
+    const signal = reqCtx?.mcpReq?.signal;
+    const fileResult = await handleFileTool(name, args, ctx, signal);
+    if (fileResult) return fileResult;
+
+    const grepResult = await handleGrepTool(name, args, ctx, signal);
+    if (grepResult) return grepResult;
+
+    const commitResult = await handleCommitTool(name, args, ctx, signal);
+    if (commitResult) return commitResult;
 
     return { content: [{ type: 'text', text: `Unknown tool: ${name}` }], isError: true };
   });
@@ -162,17 +180,7 @@ export async function startServer(
     directoryPath,
     indexReady: false,
     startedAt: Date.now(),
-    indexing: {
-      status: 'idle',
-      phase: null,
-      message: null,
-      percent: 0,
-      startedAt: null,
-      error: null,
-      lastSuccess: null,
-      lastDurationMs: 0,
-      history: [],
-    },
+    indexing: newIndexingState(),
   };
 
   // Log resolved LLM configuration
@@ -212,6 +220,7 @@ export async function startServer(
     runClusterPrimary(ctx, workerCount);
     // A scheduled reindex also refreshes disk — workers must drop caches too.
     armScheduledReindex(ctx, reindexIntervalMs, () => broadcastInvalidate(ctx.projectName));
+    startFreshness(ctx, () => broadcastInvalidate(ctx.projectName));
     if (await autoIndex(ctx, { force: opts.force })) broadcastInvalidate(ctx.projectName);
     return;
   }
@@ -257,7 +266,9 @@ export async function startServer(
       },
       ...(isReadOnlyWorker ? { workers: ctx.workers ?? [] } : {}),
       ...(ctx.searchHost ? { searchHost: ctx.searchHost } : {}),
+      ...((poller?.status() ?? ctx.freshness) ? { freshness: poller?.status() ?? ctx.freshness } : {}),
     }),
+    getAdminStatus: async () => (sideIndexOn() ? { sideIndex: await sideIndexStatus(ctx.projectName, resolvedKnowledgeConfig()) } : {}),
     collectMetrics: async () => {
       if (ctx.searchHost) setSearchHostGauges(ctx.searchHost);
       await collectIndexMetrics(ctx.projectName, resolvedKnowledgeConfig(), ctx.indexing.lastSuccess);
@@ -271,6 +282,7 @@ export async function startServer(
   // Scheduled reindex — never on a read-only worker (the cluster primary is
   // the sole writer and arms its own schedule).
   if (!isReadOnlyWorker) armScheduledReindex(ctx, reindexIntervalMs);
+  if (!isReadOnlyWorker) startFreshness(ctx);
   await autoIndex(ctx, { readOnly: isReadOnlyWorker, force: opts.force });
 }
 
@@ -285,9 +297,11 @@ export async function collectIndexMetrics(
   knowledgeConfig: KnowledgeConfig,
   lastSuccess: string | null = null,
 ): Promise<void> {
-  const owned = [metrics.indexAge, metrics.indexChunks, metrics.vectorIndexUnindexedRows, metrics.vectorIndexGrowthRatio];
+  const owned = [metrics.indexAge, metrics.indexChunks, metrics.vectorIndexUnindexedRows, metrics.vectorIndexGrowthRatio, metrics.sideQuarantinedRepos];
   let stats: { repos?: Array<{ name: string; chunkCount: number }>; lastIndexed?: string } | null;
   let health: Awaited<ReturnType<typeof readVectorIndexHealth>>;
+  // An unreadable manifest leaves only the quarantine gauge unknown (unset).
+  const quarantined = sideIndexOn() ? await quarantinedOrNull(project, knowledgeConfig) : null;
   try {
     const blobs = getBlobStore(project, knowledgeConfig);
     [stats, health] = await Promise.all([
@@ -308,6 +322,7 @@ export async function collectIndexMetrics(
     .filter((t) => Number.isFinite(t));
   if (lastMs.length) metrics.indexAge.set(Math.max(0, Math.round((Date.now() - Math.max(...lastMs)) / 1000)), labels);
   for (const r of stats?.repos ?? []) metrics.indexChunks.set(r.chunkCount, { project, repo: r.name });
+  if (quarantined) metrics.sideQuarantinedRepos.set(quarantined.length, labels);
 
   if (health) {
     metrics.vectorIndexUnindexedRows.set(health.numUnindexedRows ?? 0, labels);
@@ -455,6 +470,9 @@ interface StateMsg {
   indexing: IndexingState;
   workers: WorkerMemory[];
   searchHost?: SearchHostState;
+  freshness?: Record<string, unknown>;
+  /** The merge poller's metrics as /metrics text (the workers serve /metrics). */
+  pollerMetrics?: string[];
 }
 interface MemoryMsg {
   type: 'csm:memory';
@@ -473,7 +491,9 @@ interface RateResultMsg extends RateDecision {
 type PrimaryToWorker = IndexResultMsg | InvalidateMsg | WarmMsg | StateMsg | RateResultMsg;
 
 function sendToWorker(w: import('node:cluster').Worker | undefined, msg: PrimaryToWorker): void {
-  try { w?.send(msg); } catch { /* worker died — respawn handles it */ }
+  // The callback takes a failed write (EPIPE to a worker that just died), which
+  // would otherwise be an 'error' event nothing listens to, and crash the primary.
+  try { w?.send(msg, undefined, undefined, () => { /* worker died — respawn handles it */ }); } catch { /* worker died — respawn handles it */ }
 }
 
 /** Primary → all workers: the index is ready; then each worker swaps in a
@@ -483,7 +503,11 @@ function broadcastInvalidate(project: string): void {
   for (const w of Object.values(cluster.workers ?? {})) sendToWorker(w, msg);
   // The search host moves to the new index first, so the workers' rebuilt
   // searches read it.
-  const refreshed = searchHost ? searchHost.refresh() : Promise.resolve();
+  let refreshed: Promise<void> = Promise.resolve();
+  if (searchHost) {
+    log.info(`[swap] ${new Date().toISOString()} host refresh started`);
+    refreshed = searchHost.refresh().then(() => log.info(`[swap] ${new Date().toISOString()} host refresh swapped`));
+  }
   // One warm-up at a time: a new one starts when the last one has ended.
   warmQueue = warmQueue.then(() => refreshed).then(() => warmWorkersInTurn(project));
 }
@@ -508,7 +532,11 @@ async function warmWorkersInTurn(project: string): Promise<void> {
     if (!w || w.isDead() || !listeningWorkers.has(w)) continue;
     const id = ++warmSeq;
     await new Promise<void>((done) => {
-      const onMessage = (m: WarmedMsg) => { if (m?.type === 'csm:warmed' && m.id === id) finish(); };
+      const onMessage = (m: WarmedMsg) => {
+        if (m?.type !== 'csm:warmed' || m.id !== id) return;
+        log.info(`[swap] ${new Date().toISOString()} worker ${w!.id} warmed`);
+        finish();
+      };
       const timer = setTimeout(() => finish(), WARM_TIMEOUT_MS);
       function finish() {
         clearTimeout(timer);
@@ -563,6 +591,22 @@ export function searchHostConfig(config: KnowledgeConfig, env: NodeJS.ProcessEnv
   return { ...config, storage: { ...config.storage, cache } };
 }
 
+/** How many searches the host runs at once: CODE_SEARCH_SEARCH_HOST_MAX_QUERIES
+ *  (default 32) in all, of which at most CODE_SEARCH_SEARCH_HOST_VECTOR_QUERIES
+ *  (default 8) vector queries — the CPU-heavy part, so this is the semantic
+ *  search ceiling (CPU-bound; it scales with core count). Raise it on a
+ *  bigger machine, with UV_THREADPOOL_SIZE: LanceDB's async calls run on libuv's
+ *  threadpool. Unset or not a positive integer: the default. A vector limit
+ *  above the total is lowered to the total. */
+export function searchHostLimits(env: NodeJS.ProcessEnv = process.env): { maxQueries: number; maxVectorQueries: number } {
+  const int = (v: string | undefined, def: number) => {
+    const n = Number(v);
+    return v !== undefined && v !== '' && Number.isSafeInteger(n) && n > 0 ? n : def;
+  };
+  const maxQueries = int(env.CODE_SEARCH_SEARCH_HOST_MAX_QUERIES, 32);
+  return { maxQueries, maxVectorQueries: Math.min(int(env.CODE_SEARCH_SEARCH_HOST_VECTOR_QUERIES, 8), maxQueries) };
+}
+
 /** The primary's supervisor of the search host (set when it runs one). */
 let searchHost: { state: SearchHostState; refresh(): Promise<void>; stop(sig: NodeJS.Signals): void } | null = null;
 
@@ -590,7 +634,7 @@ function superviseSearchHost(socketPath: string): NonNullable<typeof searchHost>
     state.pid = c.pid ?? null;
     const sendHost = (msg: PrimaryToSearchHost) => { try { c.send(msg); } catch { /* exiting — 'exit' follows */ } };
     c.on('message', (msg: SearchHostToPrimary) => {
-      if (msg.type === 'ready') sendHost({ type: 'start', socketPath, config: searchHostConfig(resolvedKnowledgeConfig()) });
+      if (msg.type === 'ready') sendHost({ type: 'start', socketPath, config: searchHostConfig(resolvedKnowledgeConfig()), limits: searchHostLimits() });
       else if (msg.type === 'listening') {
         state.up = true;
         log.info(`Search host ${c.pid} serving the workers' searches at ${socketPath}`);
@@ -689,6 +733,7 @@ function runClusterPrimary(ctx: ServerContext, workerCount: number): void {
     indexing: ctx.indexing,
     workers: [...workerMemory.values()],
     ...(searchHost ? { searchHost: searchHost.state } : {}),
+    ...(poller ? { freshness: poller.status(), pollerMetrics: pollerMetricsText() } : {}),
   });
   // Mirror the writer's indexing state to the workers that answer /status,
   // /ready and /admin/api/status (polled — progress updates are frequent).
@@ -701,6 +746,10 @@ function runClusterPrimary(ctx: ServerContext, workerCount: number): void {
     for (const w of Object.values(cluster.workers ?? {})) sendToWorker(w, msg);
   }, 250).unref();
   cluster.on('online', (worker) => sendToWorker(worker, stateMsg()));
+  // grep_code's concurrency limit holds for the whole pool: the workers take their slots here.
+  serveGrepPool();
+  // The ref cache lives here: the workers lease checkouts of other refs over IPC.
+  serveRefPool(localRefStore());
   cluster.on('listening', (worker) => listeningWorkers.add(worker));
 
   cluster.on('message', (worker, msg: IndexRequestMsg | RateRequestMsg | MemoryMsg) => {
@@ -819,6 +868,8 @@ function registerWorkerIpc(ctx: ServerContext): void {
       ctx.directoryPath = msg.directoryPath;
       ctx.workers = msg.workers;
       ctx.searchHost = msg.searchHost;
+      ctx.freshness = msg.freshness;
+      if (msg.pollerMetrics) mirrorPollerMetrics(msg.pollerMetrics);
       // Readiness never regresses; the worker may have found the index on disk.
       ctx.indexReady = ctx.indexReady || msg.indexReady;
     }
@@ -886,15 +937,6 @@ function indexInChildProcess(
   });
 }
 
-const MAX_HISTORY = 50;
-
-function pushHistory(ctx: ServerContext, type: 'start' | 'progress' | 'complete' | 'error', message: string): void {
-  ctx.indexing.history.push({ timestamp: new Date().toISOString(), type, message });
-  if (ctx.indexing.history.length > MAX_HISTORY) {
-    ctx.indexing.history = ctx.indexing.history.slice(-MAX_HISTORY);
-  }
-}
-
 /** Wrap an indexFromPath call with status tracking */
 async function trackedIndex(
   ctx: ServerContext,
@@ -916,9 +958,11 @@ async function trackedIndex(
   ctx.indexing.phase = 'starting';
   ctx.indexing.message = `Starting ${label}...`;
   ctx.indexing.percent = 0;
-  ctx.indexing.startedAt = Date.now();
+  const startedAt = Date.now();
+  ctx.indexing.startedAt = startedAt;
   ctx.indexing.error = null;
-  pushHistory(ctx, 'start', `${label}: started for "${project}" at ${dirPath}`);
+  let summary: RunSummary | null = null;
+  indexScheduler?.onRunStart();
 
   try {
     // Explicit KnowledgeConfig from the unified resolver, so CODE_SEARCH_* env
@@ -927,8 +971,11 @@ async function trackedIndex(
       force: opts?.force,
       config: resolvedKnowledgeConfig(),
       onProgress: (m) => {
+        summary = parseRunSummary(m) ?? summary;
         ctx.indexing.message = m;
-        progressLog.info(m);
+        // The side index's quarantine and systemic-failure lines start with WARN.
+        if (m.startsWith('WARN ')) progressLog.warn(m.slice(5));
+        else progressLog.info(m);
       },
       onDetailedProgress: (p) => {
         ctx.indexing.phase = p.phase;
@@ -948,7 +995,11 @@ async function trackedIndex(
     ctx.indexing.lastSuccess = new Date().toISOString();
     ctx.indexing.lastDurationMs = stats.indexDurationMs;
     ctx.indexing.message = `Completed: ${stats.totalChunks} chunks, ${stats.repos.length} repos in ${Math.round(stats.indexDurationMs / 1000)}s`;
-    pushHistory(ctx, 'complete', ctx.indexing.message);
+    // A run that set repos aside: name them and their reasons in the failure entry (unknown if the manifest can't be read).
+    const quarantined = (summary as RunSummary | null)?.quarantined ? await quarantinedOrNull(project, resolvedKnowledgeConfig()) : null;
+    recordRunSuccess(ctx.indexing, summary, { label, durationMs: Date.now() - startedAt, quarantined });
+    log.info(`[swap] ${new Date().toISOString()} index run done (${label})`);
+    indexScheduler?.onRunEnd(true);
 
     return stats;
   } catch (err) {
@@ -956,7 +1007,8 @@ async function trackedIndex(
     ctx.indexing.status = 'error';
     ctx.indexing.error = msg;
     ctx.indexing.message = `Failed: ${msg}`;
-    pushHistory(ctx, 'error', msg);
+    recordRunFailure(ctx.indexing, msg, Date.now() - startedAt);
+    indexScheduler?.onRunEnd(false);
     throw err;
   }
 }
@@ -1005,4 +1057,86 @@ async function autoIndex(ctx: ServerContext, opts?: { readOnly?: boolean; force?
     log.error(`Auto-index failed: ${err instanceof Error ? err.stack ?? err.message : String(err)}`);
     return false;
   }
+}
+
+// ---------------------------------------------------------------------------
+// Freshness (all off by default): versioned clones' garbage
+// collection (CODE_SEARCH_FRESH_CLONES=1), the merge poller
+// (CODE_SEARCH_MERGE_POLL_SECONDS) and index on change
+// (CODE_SEARCH_INDEX_ON_CHANGE_MINUTES). Only in the writer (the cluster
+// primary, or a single HTTP process).
+// ---------------------------------------------------------------------------
+
+let poller: MergePoller | null = null;
+let indexScheduler: IndexScheduler | null = null;
+
+function startFreshness(ctx: ServerContext, onIndexed?: () => void, env: NodeJS.ProcessEnv = process.env): void {
+  const fresh = env.CODE_SEARCH_FRESH_CLONES === '1';
+  const pollRaw = env.CODE_SEARCH_MERGE_POLL_SECONDS;
+  const pollS = Number(pollRaw);
+
+  const sched = schedulerSettings(env);
+  if (sched) {
+    indexScheduler = new IndexScheduler({
+      ...sched,
+      // The clone root may not be known yet after a restart: no run until it is.
+      isReady: () => ctx.indexReady && !!ctx.directoryPath,
+      isIdle: () => ctx.indexing.status !== 'indexing',
+      ...(sideIndexOn() ? { foldDue: () => sideIndexFoldDue(ctx.projectName, resolvedKnowledgeConfig()) } : {}),
+      startRun: async () => {
+        await trackedIndex(ctx, ctx.projectName, ctx.directoryPath!, { label: 'index-on-change' });
+        onIndexed?.();
+      },
+      log: (line) => log.info(line),
+    });
+    indexScheduler.start();
+  }
+
+  if (pollRaw && !fresh) {
+    log.warn('[poller] off: CODE_SEARCH_FRESH_CLONES is not 1');
+  }
+  if (!fresh) return;
+
+  // Waits for the clone root (a POST /index may name it later).
+  const whenRoot = (start: (root: string) => void): void => {
+    if (ctx.directoryPath) { start(ctx.directoryPath); return; }
+    const t = setInterval(() => { if (ctx.directoryPath) { clearInterval(t); start(ctx.directoryPath); } }, 15_000);
+    t.unref();
+  };
+
+  if (pollRaw && Number.isFinite(pollS) && pollS > 0) {
+    whenRoot((root) => {
+      const zoektDir = env.CODE_SEARCH_ZOEKT_INDEX_DIR;
+      const fileLimit = Number(env.CODE_SEARCH_ZOEKT_FILE_LIMIT);
+      poller = new MergePoller({
+        root,
+        orgs: (env.INDEX_ORGS ?? '').split(',').map((o) => o.trim()).filter(Boolean),
+        intervalS: pollS,
+        client: githubClient(),
+        creds: githubCredentials(),
+        serverUrl: (env.GITHUB_SERVER_URL || 'https://github.com').replace(/\/+$/, ''),
+        zoekt: zoektDir ? {
+          indexDir: zoektDir,
+          addr: env.CODE_SEARCH_ZOEKT_ADDR || DEFAULT_ZOEKT_ADDR,
+          fileLimit: Number.isSafeInteger(fileLimit) && fileLimit > 0 ? fileLimit : 2_097_152,
+          bin: env.ZOEKT_BIN_DIR ? join(env.ZOEKT_BIN_DIR, 'zoekt-git-index') : 'zoekt-git-index',
+        } : null,
+        isIndexing: () => ctx.indexing.status === 'indexing',
+        onSwap: () => indexScheduler?.markDirty(),
+        log: (line) => log.info(line),
+      });
+      void poller.start().catch((err) => log.error(`[poller] could not start: ${err instanceof Error ? err.message : String(err)}`));
+    });
+    return;
+  }
+  if (pollRaw) log.warn(`[poller] off: CODE_SEARCH_MERGE_POLL_SECONDS=${pollRaw} is not a positive number`);
+
+  // No poller: versions the sync retires are still collected.
+  whenRoot((root) => {
+    const t = setInterval(() => {
+      void gcVersions(root, { indexing: () => ctx.indexing.status === 'indexing', log: (line) => log.info(line) })
+        .catch((err) => log.warn(`[gc] failed: ${err instanceof Error ? err.message : String(err)}`));
+    }, FRESH_LIMITS.gcEveryMs);
+    t.unref();
+  });
 }

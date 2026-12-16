@@ -14,6 +14,7 @@ import { exec, execSync } from 'node:child_process';
 import { promisify } from 'node:util';
 import { join } from 'node:path';
 import { chunkRepo, chunkChangedFiles, CHUNK_ID_VERSION } from './chunker.js';
+import { SOURCE_SET_VERSION } from './file-walker.js';
 import { buildAstGraph, incrementalGraphUpdate, generateGraphReport } from './ast-graph-builder.js';
 import { detectWorkspace } from './workspace-detector.js';
 import {
@@ -54,6 +55,11 @@ export interface RepoIndexMeta {
    *  ({@link CHUNK_ID_VERSION}); absent before v2. Any other value → the repo
    *  is re-chunked from scratch. */
   chunkIdVersion?: number;
+  /** Set of indexable files the repo was last fully walked under
+   *  ({@link SOURCE_SET_VERSION}); absent = 1. Any other value → the next
+   *  update walks the whole repo once (content-hash cache kept), so files that
+   *  became indexable without being edited are picked up. */
+  sourceSetVersion?: number;
 }
 
 const execAsync = promisify(exec);
@@ -214,7 +220,12 @@ async function processCheckout(job: RepoJob): Promise<RepoResult> {
       }
     }
   }
-  const useIncremental =
+  // Indexed under another set of indexable files: walk the whole repo once
+  // (the git diff never lists an unedited file that just became indexable).
+  // meta.files stays the content-hash cache, so only new/changed files are
+  // re-chunked, and the shard is partial — untouched files carry forward.
+  const sourceSetChanged = !!meta && (meta.sourceSetVersion ?? 1) !== SOURCE_SET_VERSION;
+  const useIncremental = !sourceSetChanged &&
     !!diff && !diff.fallbackToFull && diff.added.length + diff.modified.length + diff.deleted.length > 0;
 
   let workspaceMap: WorkspaceMap | null = null;

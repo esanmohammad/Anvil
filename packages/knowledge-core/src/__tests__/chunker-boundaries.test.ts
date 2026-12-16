@@ -78,7 +78,7 @@ before(async () => {
     '',
   ].join('\n'));
   write('types.d.ts', [
-    "declare module '@dtsl/components' {",
+    "declare module '@acme/components' {",
     '  export const VARIANTS: { primary: string };',
     '  export function isEmpty(value: unknown): boolean;',
     '  export interface ButtonProps { kind: string }',

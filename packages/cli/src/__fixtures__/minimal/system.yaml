@@ -6,4 +6,4 @@ lifecycle: development
 description: A minimal system for testing
 repos:
   - name: minimal-service
-    github: DTSL/minimal-service
+    github: acme/minimal-service

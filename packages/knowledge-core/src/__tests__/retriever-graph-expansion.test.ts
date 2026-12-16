@@ -46,21 +46,22 @@ before(async () => {
 after(() => { store.close(); rmSync(root, { recursive: true, force: true }); });
 
 /** Chunk lookups the expansion asks the vector store for, seeded by `seed`. */
-async function expansionLookups(seed: CodeChunk): Promise<string[]> {
+async function expansionLookups(seed: CodeChunk, opts?: { repos?: string[]; filter?: string }, filters: Array<string | undefined> = []): Promise<string[]> {
   const lookups: string[] = [];
   const vectorStore = {
     vectorSearch: async (): Promise<ScoredChunk[]> => [{ chunk: seed, score: 1, source: 'vector' }],
     searchByEntitySubstring: async (): Promise<ScoredChunk[]> => [],
     searchByEntityName: async (): Promise<ScoredChunk[]> => [],
     phraseSearch: async (): Promise<ScoredChunk[]> => [],
-    getChunksByEntity: async (ls: Array<{ filePath: string; entityName?: string }>): Promise<ScoredChunk[]> => {
+    getChunksByEntity: async (ls: Array<{ filePath: string; entityName?: string }>, filter?: string): Promise<ScoredChunk[]> => {
+      filters.push(filter);
       lookups.push(...ls.map((l) => `${l.filePath}::${l.entityName}`));
       return [];
     },
   } as any;
   const embedder = { name: 'expansion-stub', dimensions: 3, embed: async (t: string[]) => t.map(() => [1, 0, 0]), embedSingle: async () => [1, 0, 0] } as unknown as EmbeddingProvider;
   const r = new HybridRetriever(vectorStore, embedder, store, { maxChunks: 8, maxTokens: 12000, hybridWeights: { vector: 0.5, bm25: 0.3, graph: 0.2 } });
-  await r.retrieve(seed.entityName!, { mode: 'vector+graph' });
+  await r.retrieve(seed.entityName!, { mode: 'vector+graph', ...opts });
   return lookups;
 }
 
@@ -75,5 +76,19 @@ describe('retriever graph expansion', () => {
     const lookups = await expansionLookups(chunk('leaf.ts', 'leaf'));
     assert.deepEqual(lookups, store.neighborsOf('r::leaf.ts::leaf', 'both').map((k) => k.split('::').slice(1).join('::')));
     assert.equal(lookups.length, 4);
+  });
+
+  it('hands the expansion lookups the search filter: none, the repo filter alone, the filter alone, both ANDed', async () => {
+    const seed = chunk('leaf.ts', 'leaf');
+    const pass = async (opts?: { repos?: string[]; filter?: string }) => {
+      const filters: Array<string | undefined> = [];
+      await expansionLookups(seed, opts, filters);
+      assert.ok(filters.length > 0, 'expansion ran');
+      return [...new Set(filters)];
+    };
+    assert.deepEqual(await pass(), [undefined]);
+    assert.deepEqual(await pass({ repos: ['r'] }), [`repoName IN ('r')`]);
+    assert.deepEqual(await pass({ filter: `language IN ('ts')` }), [`language IN ('ts')`]);
+    assert.deepEqual(await pass({ repos: ['r'], filter: `language IN ('ts')` }), [`(repoName IN ('r')) AND (language IN ('ts'))`]);
   });
 });

@@ -524,9 +524,14 @@ export async function loadProfile(
  * storage backend (omit ⇒ fs defaults).
  */
 export async function loadAllProfiles(project: string, config?: KnowledgeConfig): Promise<RepoProfile[]> {
+  return [...(await loadProfilesByRepo(project, config)).values()];
+}
+
+/** Like {@link loadAllProfiles}, keyed by the blob folder (the repo's name in every tool). */
+export async function loadProfilesByRepo(project: string, config?: KnowledgeConfig): Promise<Map<string, RepoProfile>> {
   const storage = resolveStorage(project, config);
   const blobs = storage.blobs;
-  const profiles: RepoProfile[] = [];
+  const profiles = new Map<string, RepoProfile>();
 
   try {
     if (blobs instanceof FsBlobStore) {
@@ -537,7 +542,7 @@ export async function loadAllProfiles(project: string, config?: KnowledgeConfig)
         if (!entry.isDirectory()) continue;
         try {
           const profile = await blobs.getJson<RepoProfile>(`${entry.name}/${PROFILE_FILENAME}`);
-          if (profile) profiles.push(profile);
+          if (profile) profiles.set(entry.name, profile);
         } catch {
           // Skip malformed profile files
         }
@@ -551,7 +556,7 @@ export async function loadAllProfiles(project: string, config?: KnowledgeConfig)
       if (!/^[^/]+\/profile\.json$/.test(key)) continue;
       try {
         const profile = await blobs.getJson<RepoProfile>(key);
-        if (profile) profiles.push(profile);
+        if (profile) profiles.set(key.slice(0, key.indexOf('/')), profile);
       } catch {
         // Skip malformed profile files
       }

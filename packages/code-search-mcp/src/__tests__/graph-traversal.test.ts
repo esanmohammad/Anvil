@@ -33,7 +33,7 @@ function ctx(projectName: string): ServerContext {
     startedAt: 0,
     indexing: {
       status: 'idle', phase: null, message: null, percent: 0,
-      startedAt: null, error: null, lastSuccess: null, lastDurationMs: 0, history: [],
+      startedAt: null, error: null, lastSuccess: null, lastDurationMs: 0, failures: [], updates: [], lastChecked: { at: null, noChangeRunsSinceLastUpdate: 0 },
     },
   };
 }

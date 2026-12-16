@@ -115,6 +115,9 @@ export function planVectorIndex(
   return { action: 'retrain', reason };
 }
 
+/** An optimize under a prune cutoff slower than this is logged as a WARN. */
+export const OPTIMIZE_SLOW_MS = 30 * 60_000;
+
 export async function readVectorIndexHealth(blobs: BlobStorePort): Promise<VectorIndexHealth | null> {
   try {
     return await blobs.getJson<VectorIndexHealth>(VECTOR_INDEX_KEY);
@@ -151,6 +154,17 @@ export async function maintainVectorIndex(
     probes?: () => Promise<number[][]>;
     /** Where `probes` come from (calibrationKey()); default: sampled chunks. */
     calibrationKey?: string;
+    /** false: a due retrain is deferred (the counters keep growing) — the side
+     *  index's fold-ins outside the heavy window. Default true. */
+    allowRetrain?: boolean;
+    /** false: a due nprobes calibration is deferred likewise. Default true. */
+    allowCalibration?: boolean;
+    /** Side-index fold-in: record rowsDeletedSinceTrain, and skip calibration
+     *  when CODE_SEARCH_VECTOR_NPROBES pins the probe count. */
+    sideIndex?: boolean;
+    /** Passed to optimize(): prune versions older than this (default: the
+     *  retention window). The side index keeps the versions readers pin. */
+    cleanupOlderThan?: Date;
   },
 ): Promise<VectorIndexHealth | null> {
   const log = opts.log ?? ((msg: string) => console.error(`[knowledge-core] ${msg}`));
@@ -178,10 +192,17 @@ export async function maintainVectorIndex(
     rowsAddedSinceCalibration: (meta?.rowsAddedSinceCalibration ?? meta?.rowsAddedSinceTrain ?? 0) + opts.rowsWritten,
     checkedAt: new Date().toISOString(),
   };
+  if (opts.sideIndex) record.rowsDeletedSinceTrain = (meta?.rowsDeletedSinceTrain ?? 0) + (opts.rowsDeleted ?? 0);
   delete record.lastError;
   let outcome: string = plan.action === 'backoff' ? `retrain (${plan.reason}) backed off — last attempt at ${meta?.retrainStartedAt} did not finish` : '';
 
-  if (plan.action === 'ensure' || plan.action === 'retrain') {
+  if (plan.action === 'retrain' && opts.allowRetrain === false) {
+    record.retrainDeferredSince ??= new Date().toISOString();
+    outcome = `retrain (${plan.reason}) due, deferred to the heavy window (since ${record.retrainDeferredSince})`;
+  } else if (plan.action !== 'backoff') {
+    delete record.retrainDeferredSince;
+  }
+  if (plan.action === 'ensure' || (plan.action === 'retrain' && opts.allowRetrain !== false)) {
     if (plan.action === 'retrain') {
       record.retrainStartedAt = new Date().toISOString();
       await save(record);
@@ -195,6 +216,7 @@ export async function maintainVectorIndex(
         trainedAt: new Date().toISOString(),
         rowsAddedSinceTrain: 0,
       });
+      if (opts.sideIndex) record.rowsDeletedSinceTrain = 0;
       delete record.retrainStartedAt;
       await save(record);
       outcome = result.status === 'retrained' ? `retrained (${plan.reason}) in ${result.durationMs}ms` : `built in ${result.durationMs}ms`;
@@ -214,7 +236,18 @@ export async function maintainVectorIndex(
   // scans the unindexed ones, ~7 ms a query per 1k rows (200k-row table).
   const trained = record.trainedAt !== meta?.trainedAt;
   const idle = opts.rowsWritten === 0 && !opts.rowsDeleted && !trained && !(await vectors.hasUnindexedRows());
-  if (!idle) await traceMemory('optimize (fold appends into every index, compact, prune)', log, () => vectors.optimizeIndexes());
+  if (!idle) {
+    const optimizeStarted = Date.now();
+    await traceMemory('optimize (fold appends into every index, compact, prune)', log, () => vectors.optimizeIndexes(
+      opts.cleanupOlderThan ? { cleanupOlderThan: opts.cleanupOlderThan } : undefined,
+    ));
+    // Lance turns the cutoff into an age when optimize() starts, so a slow optimize prunes later than asked
+    // (the 1 h margin absorbs it): say so before it gets near the margin.
+    const tookMs = Date.now() - optimizeStarted;
+    if (opts.cleanupOlderThan && tookMs > OPTIMIZE_SLOW_MS) {
+      log(`WARN optimize with a prune cutoff took ${Math.round(tookMs / 60_000)} min (over ${OPTIMIZE_SLOW_MS / 60_000} min): the cutoff moved later by that much; the margin is 1 h`);
+    }
+  }
 
   const after = await readState();
   if (!after) {
@@ -249,7 +282,16 @@ export async function maintainVectorIndex(
     : record.calibrationKey !== key ? 'method'
     : sinceCalibration >= RECALIBRATE_GROWTH * after.rowCount ? 'growth'
     : null;
-  if (opts.probes && trigger && probeStore.vectorSearchIds && probeStore.vectorSearchExactIds) {
+  if (!trigger) delete record.calibrationDeferredSince;
+  const pinnedProbes = pinnedNprobes();
+  if (trigger && opts.sideIndex && pinnedProbes) {
+    // It can't change what searches use, and costs one exact scan per probe.
+    outcome = `${outcome ? `${outcome}; ` : ''}nprobes calibration (${trigger}) skipped: CODE_SEARCH_VECTOR_NPROBES=${pinnedProbes} pins the probe count`;
+  } else if (trigger && opts.allowCalibration === false) {
+    record.calibrationDeferredSince ??= new Date().toISOString();
+    outcome = `${outcome ? `${outcome}; ` : ''}nprobes calibration (${trigger}) due, deferred to the heavy window (since ${record.calibrationDeferredSince})`;
+  } else if (opts.probes && trigger && probeStore.vectorSearchIds && probeStore.vectorSearchExactIds) {
+    delete record.calibrationDeferredSince;
     if (trigger === 'growth') record.rowsAddedSinceCalibration = 0; // a failed attempt waits for the next growth too
     // Between trainings the partitions only gain rows, so the probes needed
     // never shrink — and sampled probes come mostly from the repos a run

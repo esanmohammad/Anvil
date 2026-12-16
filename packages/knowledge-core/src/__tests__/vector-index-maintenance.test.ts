@@ -274,4 +274,39 @@ describe('maintainVectorIndex — real LanceDB', () => {
       assert.equal(healed?.rowsAddedSinceTrain, 0);
     });
   });
+
+  it('side index: a due retrain and calibration wait while not allowed, then run; deletes are recorded', async (t) => {
+    await withStore(t, async ({ storage }) => {
+      const v = storage.vectors;
+      const probes = async (): Promise<number[][]> => rows(5).map((r) => r.embedding);
+      await v.addChunks(rows(200), { skipIndex: true });
+      const built = await maintainVectorIndex(v, storage.blobs, { ...quiet, rowsWritten: 200, probes });
+      assert.ok(built?.nprobes, 'calibrated at the build');
+
+      await v.addChunks(rows(80), { skipIndex: true });
+      const held = await maintainVectorIndex(v, storage.blobs, {
+        ...quiet, rowsWritten: 80, rowsDeleted: 7, probes, allowRetrain: false, allowCalibration: false, sideIndex: true,
+      });
+      assert.equal(held?.trainedAt, built?.trainedAt, 'no retrain outside the heavy window');
+      assert.equal(held?.rowsAddedSinceTrain, 80, 'the counter keeps growing');
+      assert.equal(held?.rowsAddedSinceCalibration, 80, 'calibration counter not reset');
+      assert.ok(held?.retrainDeferredSince && held?.calibrationDeferredSince);
+      assert.equal(held?.rowsDeletedSinceTrain, 7);
+      assert.equal(held?.numUnindexedRows, 0, 'optimize still folds the rows in');
+
+      const ran = await maintainVectorIndex(v, storage.blobs, { ...quiet, rowsWritten: 0, probes, sideIndex: true });
+      assert.equal(ran?.trainedRows, 280, 'retrained once allowed');
+      assert.equal(ran?.retrainDeferredSince, undefined);
+      assert.equal(ran?.calibrationDeferredSince, undefined);
+      assert.equal(ran?.rowsDeletedSinceTrain, 0);
+    });
+  });
+
+  it('flag-off calls write no side-index fields', async (t) => {
+    await withStore(t, async ({ storage }) => {
+      await storage.vectors.addChunks(rows(200), { skipIndex: true });
+      const r = await maintainVectorIndex(storage.vectors, storage.blobs, { ...quiet, rowsWritten: 200, rowsDeleted: 3 });
+      for (const k of ['rowsDeletedSinceTrain', 'retrainDeferredSince', 'calibrationDeferredSince']) assert.ok(!(k in (r ?? {})), k);
+    });
+  });
 });
