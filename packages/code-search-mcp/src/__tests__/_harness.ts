@@ -80,7 +80,7 @@ export function makeRepo(root: string, name: string, files: Record<string, strin
     writeFileSync(join(dir, rel), content);
   }
   const git = (...a: string[]) => execFileSync('git', ['-c', 'user.email=t@t', '-c', 'user.name=t', ...a], { cwd: dir, stdio: 'pipe' });
-  git('init', '-q');
+  git('init', '-q', '-b', 'main');
   git('add', '-A');
   git('commit', '-q', '-m', 'init');
   return dir;
