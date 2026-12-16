@@ -19,28 +19,28 @@
 #   docker run --rm -it \
 #     -p 4000:4000 \
 #     -e ANTHROPIC_API_KEY=$ANTHROPIC_API_KEY \
-#     -e PROJECT_NAME=prototyping \
+#     -e PROJECT_NAME=my-code \
 #     -e INDEX_TARGET=/repos \
-#     -v ~/prototyping:/repos:ro \
+#     -v ~/code:/repos:ro \
 #     -v code-search-data:/data \
 #     -v code-search-models:/var/lib/ollama \
 #     code-search-mcp:all
 #
-# Run against the DTSL GitHub org (all repos):
+# Run against a GitHub org (all repos):
 #   docker run --rm -it \
 #     -p 4000:4000 \
 #     -e ANTHROPIC_API_KEY=$ANTHROPIC_API_KEY \
 #     -e GITHUB_TOKEN=$GITHUB_TOKEN \
-#     -e PROJECT_NAME=dtsl \
-#     -e INDEX_TARGET=github:DTSL \
+#     -e PROJECT_NAME=acme \
+#     -e INDEX_TARGET=github:acme \
 #     -v code-search-data:/data \
 #     -v code-search-models:/var/lib/ollama \
 #     code-search-mcp:all
 #
 # Same, but filter to repos matching a regex (use this for big orgs):
-#   -e INDEX_TARGET=github:DTSL/^(observability|cell-architecture).*
+#   -e INDEX_TARGET=github:acme/^(api|web).*
 #
-# GITHUB_TOKEN needs `repo` + `read:org` scope for private repos in DTSL.
+# GITHUB_TOKEN needs `repo` + `read:org` scope for private repos in the org.
 #
 # Skip startup indexing (just serve an existing /data volume):
 #   docker run ... -e INDEX_TARGET=none ...
@@ -57,7 +57,7 @@ ENV OLLAMA_HOST=0.0.0.0:11434 \
     CODE_SEARCH_AUTH_MODE=none \
     CODE_SEARCH_DATA_DIR=/data \
     ANVIL_HOME=/data \
-    PROJECT_NAME=prototyping \
+    PROJECT_NAME=my-code \
     INDEX_TARGET=/repos
 
 RUN apt-get update && \

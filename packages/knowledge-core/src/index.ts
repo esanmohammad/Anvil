@@ -48,6 +48,15 @@ export * from './project-graph-builder.js';
 export * from './retriever.js';
 export * from './graph-query.js';
 export * from './indexer.js';
+// Side index (CODE_SEARCH_SIDE_INDEX=1): manifest, triggers, snapshot helpers.
+export * from './side-index/manifest.js';
+export * from './side-index/triggers.js';
+export * from './side-index/quarantine.js';
+export * from './side-index/window.js';
+export * from './side-index/digest.js';
+export { openSnapshotTables, cleanupCutoff } from './side-index/rollback.js';
+export * from './side-index/merging-executor.js';
+export * from './side-index/snapshot.js';
 
 // `tree-sitter-parser` exports a `computeStructuralHash` that collides with
 // `structural-hasher`'s function of the same name (different signatures, used

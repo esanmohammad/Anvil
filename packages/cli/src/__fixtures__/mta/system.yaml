@@ -1,688 +1,688 @@
-# systems/mta/system.yaml
+# systems/fulfilment/system.yaml
 schema_version: 2
-system: mta
-title: Mail Transfer Agent (MTA)
-owner: email-marketing-engine-mta
+system: fulfilment
+title: Order Fulfilment Platform
+owner: warehouse-flow-engine
 lifecycle: production
 tier: critical
 business_domains:
-  - email-delivery
-  - deliverability
+  - order-fulfilment
+  - parcel-logistics
 description: |
-  Mail Transfer Agent (MTA) system responsible for routing and delivering both marketing and transactional emails.
+  Order Fulfilment Platform system responsible for allocating stock, planning picks and dispatching both express and standard customer orders.
 
   ## Architecture Overview
 
   **Ingestion & Routing:**
-  Producers (sendmail, email-sending) write the mail body to Redis mailbody (hot storage) along with a metainfo hashmap, then publish a routing message to the `mta_router_trans` or `mta_router_marketing` Kafka topic. Cluster Routing consumes these topics, resolves the VIP and MX for the recipient domain, and pushes the mailbody key onto a Redis list keyed as `{ISP_ID}:{sending_domain}:{recipient_MX_IP}:(transactional|marketing)`. It then publishes a command message to QLM Handler via the `mta_qlm` Kafka topic.
+  Producers (storefront-checkout, marketplace-bridge) write the order payload to Redis orderbody (hot storage) along with a metainfo hashmap, then publish a routing message to the `orders_express` or `orders_standard` Kafka topic. Order Intake consumes these topics, resolves the depot and the carrier hub code for the destination region, and pushes the order body key onto a Redis list keyed as `{REGION_ID}:{depot}:{carrier_hub_code}:(express|standard)`. It then publishes a command message to Allocator Handler via the `allocation_requests` Kafka topic.
 
-  **Worker Assignment (QLM):**
-  QLM Handler selects the best available MTA worker pod (based on CPU and memory) and sends a start-consumer command on a Redis pub/sub channel named after the target pod. MTA receives the command, starts a Redis list consumer for that queue, and begins delivery — prioritising transactional over marketing. MTA creates a connection pool per queue, fetches ISP limits (messages/min, parallel connections) from the mtaprocess MongoDB collection, and relays mails through an NGINX proxy which forwards to the ESP from the IP selected by MTA.
+  **Worker Assignment (SAM):**
+  Allocator Handler selects the best available pick-runner worker pod (based on CPU and memory) and sends a start-consumer command on a Redis pub/sub channel named after the target pod. Pick Runner receives the command, starts a Redis list consumer for that lane, and begins dispatch — prioritising express over standard. Pick Runner creates a connection pool per lane, fetches carrier hub limits (parcels/min, parallel handovers) from the carrierprofile MongoDB collection, and relays parcels through an NGINX proxy which forwards to the carrier gateway from the dock selected by Pick Runner.
 
-  **Queue Recovery (QLM Scanner):**
-  QLM Scanner periodically scans the queue Redis cluster for stuck queues. When found, it clears queue metadata and re-issues a start command so a new worker can take over.
+  **Lane Recovery (Allocator Sweeper):**
+  Allocator Sweeper periodically scans the lane Redis cluster for stuck lanes. When found, it clears lane metadata and re-issues a start command so a new worker can take over.
 
-  **Deferred Mail Retry:**
-  Deferred emails have their metadata and body key stored in rs-queues2 MongoDB. The internal-deferred component polls this collection and re-submits mails that have reached their retry time back to Cluster Routing.
+  **Delayed Order Retry:**
+  Delayed orders have their metadata and body key stored in the delayed-store1 MongoDB. The delayed-retrier component polls this collection and re-submits orders that have reached their retry time back to Order Intake.
 
-  **Bounce & Reply Handling (Returnpath):**
-  Returnpath handles SMTP replies and async bounce notifications. Mail bodies are temporarily stored in a dedicated returnpath Redis, read by returnpath mta-stats for parsing and stats updates, then deleted.
+  **Return & Rejection Handling (Returns Desk):**
+  Returns Desk handles carrier replies and async rejection notifications. Order bodies are temporarily stored in a dedicated returnsdesk Redis, read by the returns stats consumers for parsing and stats updates, then deleted.
 
   **Statistics & Routing Rules:**
-  All delivery DSNs (delivered, bounced, deferred) are published to their respective Kafka topics and consumed by mta-statistics services. DSNs are also published to the `mta_rerouting` Kafka topic where regex and rate-limit rules from mtaprocess are applied — these rules update Redis to reroute traffic to a different sending domain when needed.
+  All shipment events (delivered, failed, delayed) are published to their respective Kafka topics and consumed by fulfilment-stats services. Shipment events are also published to the `carrier_rerouting` Kafka topic where regex and rate-limit rules from carrierprofile are applied — these rules update Redis to reroute traffic to a different dock when needed.
 
-  **Mail Body Storage (Hot/Cold):**
-  Mail body uses a hot/cold storage model. Hot storage is Redis mailbody. Marketing emails over 100 KB and aged-out mails are moved to Scylla (cold storage). For campaigns, a delta-compression scheme stores only the patch in mailbody; the base template is fetched from central-db by decompress-mta-template to reconstruct the personalised email. This scheme does not apply to transactional mails.
+  **Order Body Storage (Hot/Cold):**
+  Order body uses a hot/cold storage model. Hot storage is Redis orderbody. Standard orders over 100 KB and aged-out orders are moved to Scylla (cold storage). For bulk promotions, a delta-compression scheme stores only the patch in orderbody; the base catalogue bundle is fetched from catalog-db by expand-order-bundle to reconstruct the personalised order. This scheme does not apply to express orders.
 
 glossary:
-  - term: QLM
-    definition: Queue Lifecycle Manager — selects the best MTA worker pod and sends start-consumer commands via Redis pub/sub.
-  - term: DSN
-    definition: Delivery Status Notification — feedback message (delivered, bounced, deferred) emitted after an SMTP delivery attempt.
-  - term: ISP
-    definition: Internet Service Provider — receiving mail infrastructure whose rate limits must be respected.
-  - term: VIP
-    definition: Virtual IP address used for outbound SMTP connections, selected per sending domain and ISP.
-  - term: MX
-    definition: Mail eXchange DNS record pointing to the recipient's inbound mail server.
-  - term: mailbody key
-    definition: Redis key referencing the serialised email body in hot storage (Redis mailbody) or cold storage (Scylla).
-  - term: cluster routing
-    definition: The service (mta-cluster-routing) that consumes Kafka routing events, resolves recipients, and pushes mailbody keys to per-ISP Redis list queues.
-  - term: returnpath
-    definition: Component handling SMTP bounce replies and async delivery notifications, feeding statistics and rerouting rules.
-  - term: delta compression
-    definition: Storage optimisation for campaigns — only the per-recipient patch is stored in mailbody; the base template is fetched from central-db and merged at delivery time.
+  - term: SAM
+    definition: Slot Allocation Manager — selects the best pick-runner worker pod and sends start-consumer commands via Redis pub/sub.
+  - term: SEV
+    definition: Shipment Event — feedback message (delivered, failed, delayed) emitted after a carrier handover attempt.
+  - term: carrier hub
+    definition: Regional parcel-sorting site operated by a carrier, whose intake limits must be respected.
+  - term: dock
+    definition: Outbound loading point used for carrier handovers, selected per depot and carrier hub.
+  - term: hub code
+    definition: Sort code identifying the regional carrier hub that serves the recipient's address.
+  - term: order body key
+    definition: Redis key referencing the serialised order body in hot storage (Redis orderbody) or cold storage (Scylla).
+  - term: order intake
+    definition: The service (order-intake) that consumes Kafka routing events, resolves depots, and pushes order body keys to per-hub Redis list lanes.
+  - term: returns desk
+    definition: Component handling carrier rejection replies and async handover notifications, feeding statistics and rerouting rules.
+  - term: bundle compression
+    definition: Storage optimisation for bulk promotions — only the per-order patch is stored in orderbody; the base catalogue bundle is fetched from catalog-db and merged at dispatch time.
 
 invariants:
-  - id: trans-priority
-    statement: Transactional queues are always prioritised over marketing queues.
-    rationale: Protect time-sensitive email delivery (password resets, OTP codes).
+  - id: express-priority
+    statement: Express lanes are always prioritised over standard lanes.
+    rationale: Protect time-sensitive dispatch (same-day parcels, perishable goods).
     criticality: high
-  - id: routing-via-cluster-routing
-    statement: All emails must be routed through mta-cluster-routing; never publish directly to Redis delivery queues.
-    rationale: Direct writes bypass rate limiting, priority sorting, and ISP limit enforcement.
+  - id: routing-via-order-intake
+    statement: All orders must be routed through order-intake; never publish directly to Redis dispatch lanes.
+    rationale: Direct writes bypass rate limiting, priority sorting, and carrier hub limit enforcement.
     criticality: high
-  - id: mailbody-hot-cold
-    statement: Mail bodies use a hot/cold storage model — Redis mailbody for hot, Scylla for cold.
-    rationale: Keeps Redis memory bounded while preserving sub-millisecond delivery latency for recent mails.
+  - id: orderbody-hot-cold
+    statement: Order bodies use a hot/cold storage model — Redis orderbody for hot, Scylla for cold.
+    rationale: Keeps Redis memory bounded while preserving sub-millisecond dispatch latency for recent orders.
     criticality: medium
 
 sharp_edges:
-  - id: qlm-recovery-ordering
-    statement: Queue recovery depends on QLM Scanner clearing stale metadata before re-issuing a worker assignment. If scanner misses a stuck queue, no new worker is assigned.
+  - id: sam-recovery-ordering
+    statement: Lane recovery depends on Allocator Sweeper clearing stale metadata before re-issuing a worker assignment. If the sweeper misses a stuck lane, no new worker is assigned.
     impacted_components:
-      - mta-qlm-scanner
-      - mta
+      - allocator-sweeper
+      - pick-runner
     severity: high
   - id: direct-redis-write
-    statement: Publishing directly to Redis delivery queues bypasses rate limiting, priority sorting, and ISP limit enforcement. Always go through cluster routing.
+    statement: Publishing directly to Redis dispatch lanes bypasses rate limiting, priority sorting, and carrier hub limit enforcement. Always go through order intake.
     impacted_components:
-      - mta-cluster-routing
+      - order-intake
     severity: high
-  - id: delta-compression-transactional
-    statement: Delta compression only applies to campaign (marketing) emails. Transactional emails store the full body. Applying delta compression to transactional mails would break delivery.
+  - id: bundle-compression-express
+    statement: Bundle compression only applies to bulk promotion (standard) orders. Express orders store the full body. Applying bundle compression to express orders would break dispatch.
     impacted_components:
-      - decompress-mta-template
+      - expand-order-bundle
     severity: medium
 
 critical_flows:
-  - id: transactional-delivery
-    name: Transactional email delivery
-    trigger: Producer publishes transactional email (password reset, OTP, order confirmation)
+  - id: express-dispatch
+    name: Express order dispatch
+    trigger: Producer publishes an express order (same-day parcel, perishable goods, replacement shipment)
     steps:
       - component: producer
         action: publish
-        interface: kafka:mta_router_trans
-      - component: mta-cluster-routing-trans
+        interface: kafka:orders_express
+      - component: order-intake-express
         action: consume_and_route
-        interface: kafka:mta_router_trans
-        notes: Resolves VIP/MX, constructs Redis list key, pushes mailbody key
-      - component: mta-cluster-routing-trans
+        interface: kafka:orders_express
+        notes: Resolves depot/hub code, constructs Redis list key, pushes order body key
+      - component: order-intake-express
         action: publish
-        interface: kafka:mta_qlm
-      - component: mta-qlm
+        interface: kafka:allocation_requests
+      - component: allocator-handler
         action: assign_worker
         interface: redis-pubsub:{pod_name}
-        notes: Selects best MTA worker pod by CPU/memory
-      - component: mta
-        action: deliver
-        interface: redis-list:mta-queue
-        notes: Consumes queue, enforces ISP limits, delivers via NGINX proxy
-  - id: deferred-retry
-    name: Deferred mail retry
-    trigger: Deferred mail reaches retry time in rs-queues2
+        notes: Selects best pick-runner worker pod by CPU/memory
+      - component: pick-runner
+        action: dispatch
+        interface: redis-list:pick-lane
+        notes: Consumes lane, enforces carrier hub limits, hands over via NGINX proxy
+  - id: delayed-retry
+    name: Delayed order retry
+    trigger: Delayed order reaches retry time in delayed-store1
     steps:
-      - component: internal-deferred
+      - component: delayed-retrier
         action: poll
-        interface: mongo:rs-queues2
-      - component: internal-deferred
+        interface: mongo:delayed-store1
+      - component: delayed-retrier
         action: resubmit
-        interface: kafka:mta_router_trans
-        notes: Re-enters the transactional delivery flow via cluster routing
-  - id: queue-recovery
-    name: Stuck queue recovery
-    trigger: QLM Scanner detects queue with no active consumer
+        interface: kafka:orders_express
+        notes: Re-enters the express dispatch flow via order intake
+  - id: lane-recovery
+    name: Stuck lane recovery
+    trigger: Allocator Sweeper detects a lane with no active consumer
     steps:
-      - component: mta-qlm-scanner
+      - component: allocator-sweeper
         action: scan
-        interface: redis-cluster:mta-queue
-      - component: mta-qlm-scanner
+        interface: redis-cluster:pick-lanes
+      - component: allocator-sweeper
         action: clear_and_reissue
-        interface: kafka:mta_qlm
-        notes: Clears stale metadata, publishes new start command for QLM to reassign
+        interface: kafka:allocation_requests
+        notes: Clears stale metadata, publishes new start command for Allocator Handler to reassign
 
 fixtures_path: fixtures
 repos:
-  - name: sendinblue_mta
-    github: DTSL/sendinblue_mta
+  - name: pick-planner
+    github: acme/pick-planner
     repo_kind: multi-component-service
     lifecycle: production
     data_ownership:
-      - entity: isp-limits
-        source_of_truth: mtaprocess
-        notes: Messages/min and parallel connections per ISP/domain
-      - entity: deferred-mail-metadata
-        source_of_truth: rs-queues2
-        notes: Includes retry scheduling and deferred body keys
+      - entity: carrier-hub-limits
+        source_of_truth: carrierprofile
+        notes: Parcels/min and parallel handovers per carrier hub/depot
+      - entity: delayed-order-metadata
+        source_of_truth: delayed-store1
+        notes: Includes retry scheduling and delayed body keys
     description: |
-      Core MTA delivery repository. Contains the main MTA service and supporting components for ISP limit control and deferred mail retry.
+      Core picking repository. Contains the main pick-runner service and supporting components for carrier hub limit control and delayed order retry.
 
-      - **mta**: Core delivery worker. Receives start-consumer commands via Redis pub/sub, consumes transactional and
-        marketing Redis list queues (trans prioritised over marketing), creates a connection pool per queue, enforces ISP
-        limits (messages/min, parallel connections) fetched from mtaprocess, and relays mails through NGINX proxy to the ESP.
-      - **increase-isp-limit**: Manages per-ISP sending limits to improve deliverability for a given sending IP and domain.
-      - **internal-deferred**: Polls rs-queues2 for deferred mails that have reached their retry time and re-submits them
-        to Cluster Routing to be retried.
+      - **pick-runner**: Core dispatch worker. Receives start-consumer commands via Redis pub/sub, consumes express and
+        standard Redis list lanes (express prioritised over standard), creates a connection pool per lane, enforces carrier
+        hub limits (parcels/min, parallel handovers) fetched from carrierprofile, and relays parcels through NGINX proxy to the carrier gateway.
+      - **raise-carrier-cap**: Manages per-hub handover limits to improve throughput for a given dock and depot.
+      - **delayed-retrier**: Polls delayed-store1 for delayed orders that have reached their retry time and re-submits them
+        to Order Intake to be retried.
     operational_metadata:
       source_of_truth:
-        - mtaprocess for ISP limits (messages/min, parallel connections per ISP/domain)
-        - rs-queues2 for deferred mail metadata and retry scheduling
+        - carrierprofile for carrier hub limits (parcels/min, parallel handovers per hub/depot)
+        - delayed-store1 for delayed order metadata and retry scheduling
       failure_modes:
-        - stale queue ownership — worker pod dies without releasing its Redis list consumer
-        - missed start-consumer command — QLM publishes but MTA pod not listening on pub/sub channel
-        - ISP limit drift — mtaprocess not updated after ISP policy changes, causing throttling or over-sending
+        - stale lane ownership — worker pod dies without releasing its Redis list consumer
+        - missed start-consumer command — Allocator Handler publishes but the pick-runner pod is not listening on its pub/sub channel
+        - hub limit drift — carrierprofile not updated after carrier policy changes, causing throttling or over-sending
       observability:
         dashboards:
-          - grafana/mta-delivery
-          - grafana/mta-queue-depth
+          - grafana/pick-dispatch
+          - grafana/pick-lane-depth
         alerts:
-          - pagerduty/mta-delivery-latency
-          - pagerduty/mta-stuck-queues
+          - oncall/pick-dispatch-latency
+          - oncall/pick-stuck-lanes
       slo_hints:
-        - sub-second dequeue latency for transactional queues
-        - transactional emails delivered within 30s of Kafka consumption
+        - sub-second dequeue latency for express lanes
+        - express parcels handed over within 30s of Kafka consumption
       safe_changes:
-        - adding new non-required fields to DSN Kafka events
-        - increasing ISP limits in mtaprocess
+        - adding new non-required fields to SEV Kafka events
+        - increasing carrier hub limits in carrierprofile
       risky_changes:
-        - changing Redis list key format (breaks all active MTA consumers)
+        - changing Redis list key format (breaks all active pick-runner consumers)
         - modifying Kafka topic partition count (rebalances all consumers)
-        - changing ISP limit schema in mtaprocess (affects all MTA workers)
+        - changing carrier hub limit schema in carrierprofile (affects all pick-runner workers)
       rollout_notes:
-        - MTA workers must be drained before deploy (finish active queues)
-        - rolling restart safe only if QLM scanner is active to reassign stuck queues
+        - pick-runner workers must be drained before deploy (finish active lanes)
+        - rolling restart safe only if Allocator Sweeper is active to reassign stuck lanes
     components:
-      - name: mta
+      - name: pick-runner
         type: service
         language: typescript
         runtime_kind: worker
-        path: /mta
+        path: /pick-runner
         description: |
-          Core MTA delivery worker. Listens for start-consumer commands on a Redis pub/sub channel (named after the pod),
-          then consumes the assigned Redis list queue. Prioritises transactional queues over marketing. Creates a connection
-          pool per queue, fetches ISP limits from mtaprocess, and delivers mail via NGINX proxy to the ESP.
+          Core dispatch worker. Listens for start-consumer commands on a Redis pub/sub channel (named after the pod),
+          then consumes the assigned Redis list lane. Prioritises express lanes over standard. Creates a connection
+          pool per lane, fetches carrier hub limits from carrierprofile, and dispatches parcels via NGINX proxy to the carrier gateway.
         kafka:
           produces:
-            - topic: mta_stats_bounce
-            - topic: mta_stats_transactional_delivered
-            - topic: mta_stats_delivered_marketing
-            - topic: mta_stats_deferred
-            - topic: mta_rerouting
+            - topic: shipment_failed
+            - topic: shipment_delivered_express
+            - topic: shipment_delivered_standard
+            - topic: shipment_delayed
+            - topic: carrier_rerouting
         deployment:
-          kustomize_path: deploy/overlays/mta/base
-          kubernetes_label: app=mta
-      - name: increase-isp-limit
+          kustomize_path: deploy/overlays/pick-runner/base
+          kubernetes_label: app=pick-runner
+      - name: raise-carrier-cap
         type: service
         language: typescript
         runtime_kind: worker
-        path: /increase-isp-limit
-        description: Manages per-ISP sending limits (messages/min, parallel connections) to improve deliverability for a given sending IP and domain combination.
+        path: /raise-carrier-cap
+        description: Manages per-hub handover limits (parcels/min, parallel handovers) to improve throughput for a given dock and depot combination.
         depends_on_repos:
-          - repo: nodejs-library
+          - repo: node-kit
             reason: 'Shared Node.js/TypeScript utilities for logging, HTTP clients, database connections, and common middleware'
-      - name: internal-deferred
+      - name: delayed-retrier
         type: service
         language: typescript
         runtime_kind: retry-worker
-        path: /internal-deferred
-        description: Polls rs-queues2 MongoDB for deferred mails that have reached their retry time and re-submits them to Cluster Routing to be retried.
+        path: /delayed-retrier
+        description: Polls delayed-store1 MongoDB for delayed orders that have reached their retry time and re-submits them to Order Intake to be retried.
         deployment:
-          kustomize_path: deploy/overlays/mta-internal-deferred/base
-          kubernetes_label: app=mta-internal-deferred
+          kustomize_path: deploy/overlays/pick-delayed-retrier/base
+          kubernetes_label: app=pick-delayed-retrier
     depends_on:
       - type: mongo
-        name: mtaprocess
-        usage: 'ISP connection limits (messages/min, parallel connections) and VIP/sender IP details fetched per delivery queue'
+        name: carrierprofile
+        usage: 'Carrier hub limits (parcels/min, parallel handovers) and dock/depot details fetched per dispatch lane'
       - type: redis
-        name: mta
-        usage: 'MTA receives start-consumer commands via Redis pub/sub channels named after worker pods; MX cache and application state locks'
+        name: pickctl
+        usage: 'pick-runner receives start-consumer commands via Redis pub/sub channels named after worker pods; hub code cache and application state locks'
       - type: redis-cluster
-        name: mta-queue
-        usage: 'Redis Cluster for delivery queue lists; MTA consumes mailbody keys from these lists'
+        name: pick-lanes
+        usage: 'Redis Cluster for dispatch lane lists; pick-runner consumes order body keys from these lists'
       - type: redis-cluster
-        name: mailbody
-        usage: 'Redis Cluster for email body storage (hot tier); MTA fetches mail bodies from here for delivery'
+        name: orderbody
+        usage: 'Redis Cluster for order body storage (hot tier); pick-runner fetches order bodies from here for dispatch'
       - type: mongo
-        name: rs-queues2
-        usage: 'Cold storage for deferred email metadata and body keys; polled by internal-deferred to re-submit mails that have reached their retry time back to cluster routing'
+        name: delayed-store1
+        usage: 'Cold storage for delayed order metadata and body keys; polled by delayed-retrier to re-submit orders that have reached their retry time back to order intake'
       - type: scylla
-        name: mail-body-cluster
-        usage: 'Cold storage tier for email bodies; aged-out mails from Redis mailbody are moved here, and marketing emails over 100 KB are written directly to Scylla'
+        name: order-body-cluster
+        usage: 'Cold storage tier for order bodies; aged-out orders from Redis orderbody are moved here, and standard orders over 100 KB are written directly to Scylla'
       - type: wiremock
-        name: wiremock
-        usage: 'Mocks external APIs consumed by MTA services (suppression list, etc.)'
+        name: partner-api-mock
+        usage: 'Mocks external APIs consumed by pick services (fraud screening, etc.)'
     interfaces:
       consumes:
         http:
-          - name: suppression-list
-            purpose: 'Checks if a recipient email is blacklisted before delivery. Called per mail in queueMsgHandler.checkGlobalBlocklist.'
-  - name: mta-increase-isp-limit
-    github: dtsl/mta-increase-isp-limit
+          - name: fraud-screening
+            purpose: 'Checks whether a customer account is flagged before dispatch. Called per order in laneMsgHandler.checkAccountFlags.'
+  - name: carrier-cap-tuner
+    github: acme/carrier-cap-tuner
     type: service
     repo_kind: service
     language: golang
     runtime_kind: scheduler
     lifecycle: production
     description: |
-      Cron job that manages sending IP deliverability per domain. Periodically reviews ISP-level sending limits
-      and increases them for IPs that have demonstrated good reputation, improving overall throughput and deliverability.
-  - name: unified-qlm
-    github: DTSL/unified-qlm
+      Cron job that manages dock throughput per depot. Periodically reviews carrier-hub-level handover limits
+      and increases them for docks that have demonstrated good on-time rates, improving overall throughput and punctuality.
+  - name: stock-allocator
+    github: acme/stock-allocator
     repo_kind: multi-component-service
     lifecycle: production
     description: |
-      Queue List Manager (QLM) for MTA. Responsible for worker assignment and queue health monitoring.
+      Slot Allocation Manager (SAM) for the platform. Responsible for worker assignment and lane health monitoring.
 
-      - **mta-qlm** (QLM Handler): Kafka consumer of the `mta_qlm` topic. Receives queue start commands published by
-        Cluster Routing, selects the best available MTA worker pod based on CPU and memory, and sends the start-consumer
+      - **allocator-handler** (Allocator Handler): Kafka consumer of the `allocation_requests` topic. Receives lane start commands published by
+        Order Intake, selects the best available pick-runner worker pod based on CPU and memory, and sends the start-consumer
         command on the Redis pub/sub channel named after that pod.
-      - **mta-qlm-scanner**: Periodically scans the Redis queue cluster for stuck queues (queues with no active consumer).
-        Clears stuck queue metadata and re-issues a start command so a new worker can take over.
+      - **allocator-sweeper**: Periodically scans the Redis lane cluster for stuck lanes (lanes with no active consumer).
+        Clears stuck lane metadata and re-issues a start command so a new worker can take over.
     components:
-      - name: mta-qlm
+      - name: allocator-handler
         type: service
         language: "golang"
         runtime_kind: kafka-consumer
-        path: /cmd/mta-qlm
-        description: QLM Handler — Kafka consumer of mta_qlm topic. Selects the best MTA worker pod and sends start-consumer commands via Redis pub/sub.
+        path: /cmd/allocator-handler
+        description: Allocator Handler — Kafka consumer of allocation_requests topic. Selects the best pick-runner worker pod and sends start-consumer commands via Redis pub/sub.
         kafka:
           consumes:
-            - topic: mta_qlm
-              consumer_group: mta-qlm
+            - topic: allocation_requests
+              consumer_group: allocator-handler
         deployment:
-          kustomize_path: deploy/overlays/unified-qlm-mta-qlm
-          kubernetes_label: app=mta-qlm
-      - name: mta-qlm-scanner
+          kustomize_path: deploy/overlays/stock-allocator-handler
+          kubernetes_label: app=allocator-handler
+      - name: allocator-sweeper
         type: service
         language: "golang"
         runtime_kind: scheduler
-        path: /cmd/mta-qlm-scanner
-        description: Periodically scans the Redis queue cluster for stuck queues, clears their metadata, and re-issues start commands to recover delivery.
+        path: /cmd/allocator-sweeper
+        description: Periodically scans the Redis lane cluster for stuck lanes, clears their metadata, and re-issues start commands to recover dispatch.
         kafka:
           produces:
-            - topic: mta_qlm
+            - topic: allocation_requests
         deployment:
-          kustomize_path: deploy/overlays/unified-qlm-mta-qlm-scanner
-          kubernetes_label: app=mta-qlm-scanner
+          kustomize_path: deploy/overlays/stock-allocator-sweeper
+          kubernetes_label: app=allocator-sweeper
     depends_on:
       - type: kafka
         name: kafka
         version: "3.6"
-        usage: 'mta-qlm consumes the mta_qlm topic to receive queue start commands from Cluster Routing'
+        usage: 'allocator-handler consumes the allocation_requests topic to receive lane start commands from Order Intake'
       - type: redis
-        name: mta
-        usage: 'mta-qlm sends start-consumer commands to MTA worker pods via Redis pub/sub channels named after each pod'
+        name: pickctl
+        usage: 'allocator-handler sends start-consumer commands to pick-runner worker pods via Redis pub/sub channels named after each pod'
       - type: redis-cluster
-        name: mta-queue
-        usage: 'mta-qlm-scanner scans this cluster to detect stuck queues and trigger recovery'
-  - name: mta-cluster-routing
-    github: DTSL/mta-cluster-routing
+        name: pick-lanes
+        usage: 'allocator-sweeper scans this cluster to detect stuck lanes and trigger recovery'
+  - name: order-intake
+    github: acme/order-intake
     type: service
     repo_kind: multi-component-service
     lifecycle: production
     description: |
-      Responsible for routing incoming email messages from producers (sendmail, email-sending) into the correct
-      Redis delivery queues. For each message it resolves the VIP and MX for the recipient domain, constructs a
-      Redis list key in the format `{ISP_ID}:{sending_domain}:{recipient_MX_IP}:(transactional|marketing)`, and
-      pushes the mailbody key onto that list. It then publishes a start-consumer command to QLM Handler via the
-      `mta_qlm` Kafka topic so that an MTA worker is assigned to the queue.
+      Responsible for routing incoming orders from producers (storefront-checkout, marketplace-bridge) into the correct
+      Redis dispatch lanes. For each order it resolves the depot and the hub code for the destination region, constructs a
+      Redis list key in the format `{REGION_ID}:{depot}:{carrier_hub_code}:(express|standard)`, and
+      pushes the order body key onto that list. It then publishes a start-consumer command to Allocator Handler via the
+      `allocation_requests` Kafka topic so that a pick-runner worker is assigned to the lane.
     operational_metadata:
       failure_modes:
-        - VIP/MX resolution failure — emails routed to wrong cluster or dropped
-        - Redis Cluster CLUSTERDOWN — queue writes fail, messages back-pressure in Kafka
+        - depot/hub code resolution failure — orders routed to wrong depot or dropped
+        - Redis Cluster CLUSTERDOWN — lane writes fail, messages back-pressure in Kafka
       slo_hints:
-        - p99 routing latency < 50ms per message
+        - p99 routing latency < 50ms per order
       risky_changes:
-        - changing Redis list key format (breaks all MTA consumers reading queues)
-        - changing Kafka topic schema for mta_qlm (breaks QLM handler)
+        - changing Redis list key format (breaks all pick-runner consumers reading lanes)
+        - changing Kafka topic schema for allocation_requests (breaks Allocator Handler)
       safe_changes:
         - adding new metadata fields to the routing event (backward compatible)
     components:
-      - name: mta-cluster-routing-trans
+      - name: order-intake-express
         type: service
         language: golang
         runtime_kind: kafka-consumer
-        path: /cmd/mta-cluster-routing
-        description: Cluster routing consumer for transactional emails.
+        path: /cmd/order-intake
+        description: Order intake consumer for express orders.
         kafka:
           consumes:
-            - topic: mta_router_trans
-              consumer_group: mta-cluster-routing-trans
+            - topic: orders_express
+              consumer_group: order-intake-express
           produces:
-            - topic: mta_qlm
+            - topic: allocation_requests
         deployment:
-          kustomize_path: deploy/overlays/mta-cluster-routing-mta-cluster-routing-transactional/base
-          kubernetes_label: app=mta-cluster-routing-trans
-      - name: mta-cluster-routing-marketing
+          kustomize_path: deploy/overlays/order-intake-order-intake-express/base
+          kubernetes_label: app=order-intake-express
+      - name: order-intake-standard
         type: service
         language: golang
         runtime_kind: kafka-consumer
-        path: /cmd/mta-cluster-routing
-        description: Cluster routing consumer for marketing emails.
+        path: /cmd/order-intake
+        description: Order intake consumer for standard orders.
         kafka:
           consumes:
-            - topic: mta_router_marketing
-              consumer_group: mta-cluster-routing-marketing
+            - topic: orders_standard
+              consumer_group: order-intake-standard
           produces:
-            - topic: mta_qlm
+            - topic: allocation_requests
         deployment:
-          kustomize_path: deploy/overlays/mta-cluster-routing-mta-cluster-routing-marketing/base
-          kubernetes_label: app=mta-cluster-routing-marketing
-      - name: local-mail-injector
+          kustomize_path: deploy/overlays/order-intake-order-intake-standard/base
+          kubernetes_label: app=order-intake-standard
+      - name: local-order-injector
         type: service
         language: golang
         runtime_kind: local-benchmark
-        path: /cmd/local-mail-injector
-        description: Local test tool that injects 200 transactional emails into the MTA pipeline (100 mails, 5s pause, 100 mails) for benchmarking cluster routing end-to-end.
+        path: /cmd/local-order-injector
+        description: Local test tool that injects 200 express orders into the fulfilment pipeline (100 orders, 5s pause, 100 orders) for benchmarking order intake end-to-end.
         deployment:
-          kustomize_path: deploy/overlays/local-mail-injector/base
-          kubernetes_label: app=local-mail-injector
+          kustomize_path: deploy/overlays/local-order-injector/base
+          kubernetes_label: app=local-order-injector
     depends_on:
       - type: mongo
-        name: mtaprocess
-        usage: 'Fetches VIP and sender IP details, and resolves MX records for recipient domains to construct the delivery queue key'
+        name: carrierprofile
+        usage: 'Fetches dock and depot details, and resolves hub codes for destination regions to construct the dispatch lane key'
       - type: redis-cluster
-        name: mailbody
-        usage: 'Redis Cluster for email body storage (ioredis Cluster mode requires CLUSTER SLOTS)'
+        name: orderbody
+        usage: 'Redis Cluster for order body storage (ioredis Cluster mode requires CLUSTER SLOTS)'
       - type: redis
-        name: mta
-        usage: 'MX cache and application state locks'
+        name: pickctl
+        usage: 'Hub code cache and application state locks'
       - type: redis-cluster
-        name: mta-queue
-        usage: 'Redis Cluster where delivery queue lists are created and mailbody keys are pushed'
+        name: pick-lanes
+        usage: 'Redis Cluster where dispatch lane lists are created and order body keys are pushed'
     interfaces:
       exposes:
         kafka:
-          - topic: mta-cluster-routing-async-api
-            purpose: Kafka consumer for mta_router_trans and mta_router_marketing topics published by producers (sendmail, email-sending)
-  - name: return-path
-    github: DTSL/return-path
+          - topic: order-intake-async-api
+            purpose: Kafka consumer for orders_express and orders_standard topics published by producers (storefront-checkout, marketplace-bridge)
+  - name: returns-desk
+    github: acme/returns-desk
     type: service
     repo_kind: service
     language: nodejs
     runtime_kind: http-service
     lifecycle: production
     description: |
-      SMTP server that handles mail replies and asynchronous bounce notifications returned from ESPs after delivery.
-      When a reply or bounce is received, it looks up the originating client email from central-db to forward replies,
-      temporarily stores the mail body in the returnpath Redis for downstream stats processing, then publishes events
-      to the appropriate mta-statistics Kafka topics. The returnpath mta-stats apps read from the returnpath Redis,
+      HTTP gateway that handles carrier replies and asynchronous rejection notifications returned from carrier gateways after handover.
+      When a reply or rejection is received, it looks up the originating customer contact from account-db to forward replies,
+      temporarily stores the order body in the returnsdesk Redis for downstream stats processing, then publishes events
+      to the appropriate fulfilment-stats Kafka topics. The returns stats apps read from the returnsdesk Redis,
       parse the events, push stats, and delete the entry.
     deployment:
-      kustomize_path: deploy/overlays/returnpath/base
-      kubernetes_label: app=return-path
+      kustomize_path: deploy/overlays/returnsdesk/base
+      kubernetes_label: app=returns-desk
     depends_on:
       - type: mongo
-        name: central-db
-        usage: 'Fetches the client email address to forward replies to when mails are received in returnpath'
+        name: account-db
+        usage: 'Fetches the customer contact to forward replies to when carrier replies are received in the returns desk'
       - type: mongo
-        name: mtaprocess
-        usage: 'ISP and sender IP details used when processing bounce and reply notifications'
+        name: carrierprofile
+        usage: 'Carrier hub and dock details used when processing rejection and reply notifications'
       - type: redis-cluster
-        name: mailbody
-        usage: 'Redis Cluster for email body storage (ioredis Cluster mode requires CLUSTER SLOTS)'
+        name: orderbody
+        usage: 'Redis Cluster for order body storage (ioredis Cluster mode requires CLUSTER SLOTS)'
       - type: redis
-        name: returnpath
-        usage: 'Temporary storage for returnpath mail bodies; read by returnpath mta-stats apps for parsing and stats updates, then deleted'
+        name: returnsdesk
+        usage: 'Temporary storage for returns desk order bodies; read by returns stats apps for parsing and stats updates, then deleted'
     depends_on_repos:
-      - repo: nodejs-library
+      - repo: node-kit
         reason: 'Shared Node.js/TypeScript utilities for logging, HTTP clients, database connections, and common middleware'
-  - name: decompress-mta-template
-    github: dtsl/decompress-mta-template
+  - name: expand-order-bundle
+    github: acme/expand-order-bundle
     type: service
     repo_kind: service
     language: golang
     runtime_kind: http-service
     lifecycle: production
     description: |
-      Service that reconstructs personalised marketing email bodies by applying a delta patch (stored in Redis mailbody)
-      against a base campaign template (fetched from central-db MongoDB). This delta-compression scheme reduces the
-      size of data stored in mailbody for campaign sends. Not used for transactional mails, which store the full body directly.
+      Service that reconstructs personalised standard orders by applying a delta patch (stored in Redis orderbody)
+      against a base catalogue bundle (fetched from catalog-db MongoDB). This delta-compression scheme reduces the
+      size of data stored in orderbody for bulk promotion orders. Not used for express orders, which store the full body directly.
     depends_on:
       - type: mongo
-        name: central-db
-        usage: 'Retrieves the base campaign template to apply against the delta patch stored in mailbody redis, reconstructing the personalised email; reduces mailbody storage size for campaigns (not used for transactional mails)'
-  - name: mta-routing-engine
-    github: DTSL/mta-routing-engine
+        name: catalog-db
+        usage: 'Retrieves the base catalogue bundle to apply against the delta patch stored in orderbody redis, reconstructing the personalised order; reduces orderbody storage size for bulk promotions (not used for express orders)'
+  - name: carrier-rerouter
+    github: acme/carrier-rerouter
     type: service
     repo_kind: service
     runtime_kind: kafka-consumer
     lifecycle: production
     kafka:
       consumes:
-        - topic: mta_rerouting
-          consumer_group: mta-routing-engine-mta_rerouting_new
+        - topic: carrier_rerouting
+          consumer_group: carrier-rerouter-carrier_rerouting_new
     description: |
-      Applies deliverability routing rules to all mail delivery DSNs. Consumes DSNs from MTA via Kafka,
-      reads rate-limit and regex-based routing rules from mtaprocess MongoDB, and updates Redis with rerouting
-      instructions that tell MTA to switch a queue's traffic to a different sending domain. Used to dynamically
-      manage sending reputation by redistributing traffic across IPs and domains without restarting MTA workers.
+      Applies on-time routing rules to all shipment events. Consumes SEVs from pick-runner via Kafka,
+      reads rate-limit and regex-based routing rules from carrierprofile MongoDB, and updates Redis with rerouting
+      instructions that tell pick-runner to switch a lane's traffic to a different dock. Used to dynamically
+      manage carrier performance by redistributing traffic across docks and depots without restarting pick-runner workers.
     depends_on:
       - type: kafka
         name: kafka
         version: "3.6"
-        usage: 'Consumes the mta_rerouting topic published by MTA with all delivery outcomes'
+        usage: 'Consumes the carrier_rerouting topic published by pick-runner with all handover outcomes'
       - type: mongo
-        name: mtaprocess
+        name: carrierprofile
         usage: 'Source of rate-limit and regex-based routing rules that determine when and how to reroute traffic'
       - type: redis
-        name: mta
-        usage: 'Writes rerouting instructions that MTA reads to redirect a queue to a different sending domain'
-  - name: smtp-benchmark
-    github: DTSL/smtp-benchmark
+        name: pickctl
+        usage: 'Writes rerouting instructions that pick-runner reads to redirect a lane to a different dock'
+  - name: carrier-sandbox
+    github: acme/carrier-sandbox
     repo_kind: tooling
     lifecycle: production
     description: |
-      SMTP server to benchmark MTA. 
+      HTTP sink to benchmark pick-runner.
     components:
-      - name: smtp-benchmark
+      - name: carrier-sandbox
         type: service
         language: "golang"
         runtime_kind: local-benchmark
-        path: /cmd/smtp-benchmark
-        description: Simple SMTP server written in go to accept mails from mta
+        path: /cmd/carrier-sandbox
+        description: Simple HTTP server written in go to accept parcels from pick-runner
         deployment:
-          kustomize_path: deploy/overlays/smtp-benchmark-sink
-          kubernetes_label: app=smtp-benchmark-sink
-  - name: mta-statistics
-    github: DTSL/mta-statistics
+          kustomize_path: deploy/overlays/carrier-sandbox-sink
+          kubernetes_label: app=carrier-sandbox-sink
+  - name: fulfilment-stats
+    github: acme/fulfilment-stats
     repo_kind: multi-component-service
     lifecycle: production
     description: |
-      Multi-component repository of Kafka consumers responsible for processing MTA delivery events and updating statistics.
-      Each component consumes a specific event type (bounce, delivered-transactional, delivered-marketing, returnpath-bounce, deferred)
-      and writes aggregated stats to ClickHouse. Bounce classification uses regex rules from mtaprocess. Campaign-level and
-      user-level stats (blacklist, soft-bounce counters) are maintained in client-db.
+      Multi-component repository of Kafka consumers responsible for processing shipment events and updating statistics.
+      Each component consumes a specific event type (failed, delivered-express, delivered-standard, returns-rejected, delayed)
+      and writes aggregated stats to ClickHouse. Failure classification uses regex rules from carrierprofile. Promotion-level and
+      account-level stats (flagged-account, soft-failure counters) are maintained in account-db.
     operational_metadata:
       source_of_truth:
-        - ClickHouse for raw delivery event statistics (OLAP analytics)
-        - client-db for campaign-level and user-level counters (delivered, bounced, blacklisted)
-        - mtaprocess for bounce regex classification rules
+        - ClickHouse for raw shipment event statistics (OLAP analytics)
+        - account-db for promotion-level and account-level counters (delivered, failed, flagged)
+        - carrierprofile for failure regex classification rules
       failure_modes:
         - Kafka consumer lag — stats delayed, dashboards stale
         - ClickHouse write failure — raw events lost (no retry buffer)
-        - bounce misclassification — wrong regex in mtaprocess marks hard bounce as soft or vice versa
+        - failure misclassification — wrong regex in carrierprofile marks a hard failure as soft or vice versa
       observability:
         dashboards:
-          - grafana/mta-statistics
-          - grafana/mta-bounce-classification
+          - grafana/fulfilment-stats
+          - grafana/fulfilment-failure-classification
         alerts:
-          - pagerduty/mta-stats-consumer-lag
+          - oncall/fulfilment-stats-consumer-lag
       risky_changes:
-        - changing bounce classification regex in mtaprocess (affects all historical consistency)
+        - changing failure classification regex in carrierprofile (affects all historical consistency)
         - changing ClickHouse table schema (requires migration of analytics queries)
       safe_changes:
         - adding new Kafka consumer component for a new event type
         - adding new ClickHouse columns (additive schema change)
     components:
-      - name: mta-delete
+      - name: archive-sweeper
         type: service
         language: golang
         runtime_kind: kafka-consumer
         path: /
         kafka:
           consumes:
-            - topic: mta_delete
-              consumer_group: mta-delete
+            - topic: order_archive
+              consumer_group: archive-sweeper
         interfaces:
           exposes:
             kafka:
-              - topic: mta-delete-api
-                purpose: Kafka consumer for processing marketing mail delete events.
+              - topic: archive-sweeper-api
+                purpose: Kafka consumer for processing standard order archive events.
         deployment:
-          kustomize_path: deploy/overlays/mta-statistics-mta-delete/base
-          kubernetes_label: app=mta-delete
-      - name: mta-statistics-bounces
+          kustomize_path: deploy/overlays/fulfilment-stats-archive-sweeper/base
+          kubernetes_label: app=archive-sweeper
+      - name: stats-shipment-failed
         type: service
         language: golang
         runtime_kind: kafka-consumer
-        path: /mta-statistics-bounces
+        path: /stats-shipment-failed
         kafka:
           consumes:
-            - topic: mta_stats_bounce
-              consumer_group: mta-statistics-bounces
+            - topic: shipment_failed
+              consumer_group: stats-shipment-failed
           produces:
-            - topic: mta_delete
+            - topic: order_archive
         interfaces:
           exposes:
             kafka:
-              - topic: mta-statistics-bounces-async-api
-                purpose: Kafka consumer for bounce event reporting. Classifies bounces (hard/soft/spam) using regex rules from mtaprocess and writes stats to ClickHouse.
+              - topic: stats-shipment-failed-async-api
+                purpose: Kafka consumer for failure event reporting. Classifies failures (hard/soft/damaged) using regex rules from carrierprofile and writes stats to ClickHouse.
         depends_on_repos:
-          - repo: golang-libraries
+          - repo: go-kit
             reason: 'Shared Go utilities for Kafka consumer setup, structured logging, ClickHouse and MongoDB clients'
         deployment:
-          kustomize_path: deploy/overlays/mta-statistics-bounce/base
-          kubernetes_label: app=mta-statistics-bounce
-      - name: mta-statistics-delivered-transactional
+          kustomize_path: deploy/overlays/fulfilment-stats-failed/base
+          kubernetes_label: app=fulfilment-stats-failed
+      - name: stats-delivered-express
         type: service
         language: golang
         runtime_kind: kafka-consumer
-        path: /mta-statistics-delivered-transactional
+        path: /stats-delivered-express
         kafka:
           consumes:
-            - topic: mta_stats_transactional_delivered
-              consumer_group: mta-statistics-delivered-transactional
+            - topic: shipment_delivered_express
+              consumer_group: stats-delivered-express
         interfaces:
           exposes:
             kafka:
-              - topic: mta-statistics-delivered-transactional-async-api
-                purpose: Kafka consumer for transactional delivered event reporting. Updates delivery stats in ClickHouse and campaign counters in client-db.
+              - topic: stats-delivered-express-async-api
+                purpose: Kafka consumer for express delivered event reporting. Updates delivery stats in ClickHouse and promotion counters in account-db.
         depends_on_repos:
-          - repo: golang-libraries
+          - repo: go-kit
             reason: 'Shared Go utilities for Kafka consumer setup, structured logging, ClickHouse and MongoDB clients'
         deployment:
-          kustomize_path: deploy/overlays/mta-statistics-delivered-transactional/base
-          kubernetes_label: app=mta-statistics-delivered-transactional
-      - name: marketing-delivered
+          kustomize_path: deploy/overlays/fulfilment-stats-delivered-express/base
+          kubernetes_label: app=fulfilment-stats-delivered-express
+      - name: standard-delivered
         type: service
         language: golang
         runtime_kind: kafka-consumer
-        path: /marketing-delivered
+        path: /standard-delivered
         kafka:
           consumes:
-            - topic: mta_stats_delivered_marketing
-              consumer_group: marketing-delivered
+            - topic: shipment_delivered_standard
+              consumer_group: standard-delivered
           produces:
-            - topic: mta_delete
-            - topic: marketing-delivered
+            - topic: order_archive
+            - topic: standard-delivered
         interfaces:
           exposes:
             kafka:
-              - topic: marketing-delivered-async-api
-                purpose: Kafka consumer for marketing delivered event reporting. Updates campaign-level delivery stats.
+              - topic: standard-delivered-async-api
+                purpose: Kafka consumer for standard delivered event reporting. Updates promotion-level delivery stats.
         deployment:
-          kustomize_path: deploy/overlays/mta-statistics-delivered-marketing/base
-          kubernetes_label: app=mta-statistics-delivered-marketing
-      - name: marketing-aggregator
+          kustomize_path: deploy/overlays/fulfilment-stats-delivered-standard/base
+          kubernetes_label: app=fulfilment-stats-delivered-standard
+      - name: standard-aggregator
         type: service
         language: golang
         runtime_kind: kafka-consumer
-        path: /marketing-aggregator
+        path: /standard-aggregator
         kafka:
           consumes:
-            - topic: marketing-delivered
-              consumer_group: marketing-aggregator
+            - topic: standard-delivered
+              consumer_group: standard-aggregator
         interfaces:
           exposes:
             kafka:
-              - topic: mta-statistics-marketing-delivered-aggregator-api
-                purpose: Kafka consumer that aggregates marketing delivered events into batches for efficient stats writes.
+              - topic: fulfilment-stats-standard-delivered-aggregator-api
+                purpose: Kafka consumer that aggregates standard delivered events into batches for efficient stats writes.
         deployment:
-          kustomize_path: deploy/overlays/mta-statistics-marketing-delivered-aggregator/base
-          kubernetes_label: app=mta-statistics-marketing-delivered-aggregator
-      - name: mta-statistics-returnpath-bounces
+          kustomize_path: deploy/overlays/fulfilment-stats-standard-delivered-aggregator/base
+          kubernetes_label: app=fulfilment-stats-standard-delivered-aggregator
+      - name: stats-returns-rejected
         type: service
         language: golang
         runtime_kind: kafka-consumer
-        path: /mta-statistics-returnpath-bounces
+        path: /stats-returns-rejected
         kafka:
           consumes:
-            - topic: mta_stats_returnpath_bounce
-              consumer_group: mta-statistics-returnpath-bounces
+            - topic: returns_rejected
+              consumer_group: stats-returns-rejected
           produces:
-            - topic: mta_stats_returnpath_marketing_delete
+            - topic: returns_archive
         interfaces:
           exposes:
             kafka:
-              - topic: mta-statistics-returnpath-bounces-async-api
-                purpose: Kafka consumer for returnpath bounce event reporting. Processes async bounce notifications received via the returnpath SMTP server.
+              - topic: stats-returns-rejected-async-api
+                purpose: Kafka consumer for returns rejection event reporting. Processes async rejection notifications received via the returns desk gateway.
         depends_on_repos:
-          - repo: golang-libraries
+          - repo: go-kit
             reason: 'Shared Go utilities for Kafka consumer setup, structured logging, ClickHouse and MongoDB clients'
         deployment:
-          kustomize_path: deploy/overlays/mta-statistics-returnpath-bounce/base
-          kubernetes_label: app=mta-statistics-returnpath-bounce
-      - name: mta-statistics-returnpath-bounces-delete
+          kustomize_path: deploy/overlays/fulfilment-stats-returns-rejected/base
+          kubernetes_label: app=fulfilment-stats-returns-rejected
+      - name: stats-returns-archive
         type: service
         language: golang
         runtime_kind: kafka-consumer
-        path: /mta-statistics-returnpath-bounces-delete
+        path: /stats-returns-archive
         kafka:
           consumes:
-            - topic: mta_stats_returnpath_marketing_delete
-              consumer_group: mta-statistics-returnpath-bounce-delete
+            - topic: returns_archive
+              consumer_group: stats-returns-archive
         interfaces:
           exposes:
             kafka:
-              - topic: mta-statistics-returnpath-bounces-delete-async-api
-                purpose: Kafka consumer for processing delete events. Batches the events by client_id and submits batch delete api calls.
+              - topic: stats-returns-archive-async-api
+                purpose: Kafka consumer for processing archive events. Batches the events by account_id and submits batch archive api calls.
         depends_on_repos:
-          - repo: golang-libraries
+          - repo: go-kit
             reason: 'Shared Go utilities for Kafka consumer setup, structured logging, ClickHouse and MongoDB clients'
         deployment:
-          kustomize_path: deploy/overlays/mta-statistics-returnpath-bounces-batch-delete/base
-          kubernetes_label: app=mta-statistics-returnpath-bounces-delete
-      - name: mta-statistics-deferred
+          kustomize_path: deploy/overlays/fulfilment-stats-returns-batch-archive/base
+          kubernetes_label: app=fulfilment-stats-returns-archive
+      - name: stats-shipment-delayed
         type: service
         language: golang
         runtime_kind: kafka-consumer
-        path: /mta-statistics-deferred
+        path: /stats-shipment-delayed
         kafka:
           consumes:
-            - topic: mta_stats_deferred
-              consumer_group: mta-statistics-deferred
+            - topic: shipment_delayed
+              consumer_group: stats-shipment-delayed
         interfaces:
           exposes:
             kafka:
-              - topic: mta-statistics-deferred-async-api
-                purpose: Kafka consumer for deferred mail event reporting. Records deferral stats in ClickHouse.
+              - topic: stats-shipment-delayed-async-api
+                purpose: Kafka consumer for delayed order event reporting. Records delay stats in ClickHouse.
         depends_on_repos:
-          - repo: golang-libraries
+          - repo: go-kit
             reason: 'Shared Go utilities for Kafka consumer setup, structured logging, ClickHouse and MongoDB clients'
         deployment:
-          kustomize_path: deploy/overlays/mta-statistics-deferred/base
-          kubernetes_label: app=mta-statistics-deferred
-      - name: mta-statistics
+          kustomize_path: deploy/overlays/fulfilment-stats-delayed/base
+          kubernetes_label: app=fulfilment-stats-delayed
+      - name: fulfilment-stats
         type: umbrella
         language: ""
         runtime_kind: library
-        path: /mta-statistics
+        path: /fulfilment-stats
     depends_on:
       - type: kafka
         name: kafka
         version: "3.9.0"
-        usage: 'Consumes delivery event topics (delivered, bounce, returnpath bounce, deferred) published by MTA components to update statistics'
+        usage: 'Consumes shipment event topics (delivered, failed, returns rejected, delayed) published by pick components to update statistics'
       - type: clickhouse
         name: clickhouse
-        usage: 'Raw event storage for delivery statistics; used for OLAP-style analytics queries and reporting dashboards'
+        usage: 'Raw event storage for shipment statistics; used for OLAP-style analytics queries and reporting dashboards'
       - type: redis
-        name: redis-sentinel-mta-cache
-        usage: 'MX cache lookups and application state locks shared across MTA statistics components'
+        name: redis-sentinel-fulfil-cache
+        usage: 'Hub code cache lookups and application state locks shared across fulfilment stats components'
       - type: mongo
-        name: client-db
-        usage: 'Campaign-level stats updates (e.g. delivered/bounce counts per campaign); user-level details including blacklist status and soft-bounce counters'
+        name: account-db
+        usage: 'Promotion-level stats updates (e.g. delivered/failed counts per promotion); account-level details including flagged status and soft-failure counters'
       - type: mongo
-        name: mtaprocess
-        usage: 'Bounce regex classification rules used to categorise bounce events into hard/soft/spam etc.'
+        name: carrierprofile
+        usage: 'Failure regex classification rules used to categorise failure events into hard/soft/damaged etc.'

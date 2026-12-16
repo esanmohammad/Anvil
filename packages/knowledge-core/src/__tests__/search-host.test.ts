@@ -423,6 +423,7 @@ describe('search host client failures', () => {
       ['getByIds', () => store.getByIds(['c1'])],
       ['getChunksByEntity', () => store.getChunksByEntity([{ repoName: 'r', filePath: 'f.ts' }])],
       ['getChunksByFile', () => store.getChunksByFile('r', 'f.ts')],
+      ['fileChunkRanges', () => store.fileChunkRanges([{ repoName: 'r', filePath: 'f.ts' }])],
     ];
     await Promise.all(reads.map(([name, read]) => assert.rejects(read(), SearchUnavailableError, name)));
     // search_exact's retrieval (bm25 mode) fails too, instead of finding nothing.

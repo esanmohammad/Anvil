@@ -47,13 +47,13 @@ function curveStore(hits: (nprobes: number) => number) {
 const steps = (points: Array<[number, number]>, below: number) => (p: number): number =>
   points.reduce((h, [at, v]) => (p >= at ? v : h), below);
 
-/** Recall@10 measured on dtsl-org (2.16M rows, 1,373 partitions) with 16 real
- *  queries at these probe counts: it flattens at 150. */
-const DTSL_CURVE = steps([[20, 74], [40, 80], [70, 90], [100, 93], [150, 96], [200, 96], [300, 96], [474, 97], [1373, 100]], 60);
+/** Recall@10 measured on a large index (about 2M rows, 1,373 partitions) with 16
+ *  sample queries at these probe counts: it flattens at 150. */
+const LARGE_CURVE = steps([[20, 74], [40, 80], [70, 90], [100, 93], [150, 96], [200, 96], [300, 96], [474, 97], [1373, 100]], 60);
 
 describe('calibrateNprobes: knee of the recall curve', () => {
-  it('on the measured dtsl-org curve, picks 150 probes, where recall stops rising', async () => {
-    const { store } = curveStore(DTSL_CURVE);
+  it('on a measured large-index curve, picks 150 probes, where recall stops rising', async () => {
+    const { store } = curveStore(LARGE_CURVE);
     const c = await calibrateNprobes(store, queries, { ...base, knee: KNEE });
     assert.deepEqual(pick(c), { nprobes: 150, recall: 0.96, reason: 'target' });
   });
@@ -89,12 +89,12 @@ describe('calibrateNprobes: knee of the recall curve', () => {
   it('never goes below minNprobes', async () => {
     const knee = await calibrateNprobes(curveStore(steps([[73, 90], [148, 93]], 50)).store, queries, { ...base, knee: KNEE, minNprobes: 300 });
     assert.deepEqual(pick(knee), { nprobes: 300, recall: 0.93, reason: 'floor' });
-    const target = await calibrateNprobes(curveStore(DTSL_CURVE).store, queries, { ...base, knee: KNEE, minNprobes: 474 });
+    const target = await calibrateNprobes(curveStore(LARGE_CURVE).store, queries, { ...base, knee: KNEE, minNprobes: 474 });
     assert.deepEqual(pick(target), { nprobes: 474, recall: 0.97, reason: 'floor' });
   });
 
   it('records the curve, ascending, with alsoMeasure counts that do not change the choice', async () => {
-    const c = await calibrateNprobes(curveStore(DTSL_CURVE).store, queries, { ...base, knee: KNEE, alsoMeasure: [40, 5000] });
+    const c = await calibrateNprobes(curveStore(LARGE_CURVE).store, queries, { ...base, knee: KNEE, alsoMeasure: [40, 5000] });
     assert.equal(c.nprobes, 150);
     const at = new Map(c.curve.map((p) => [p.nprobes, Math.round(p.recall * 100) / 100]));
     assert.equal(at.get(40), 0.8, 'the pinned count is measured');
@@ -105,7 +105,7 @@ describe('calibrateNprobes: knee of the recall curve', () => {
   });
 
   it('runs each query\'s exact scan once, one at a time', async () => {
-    const { store, calls } = curveStore(DTSL_CURVE);
+    const { store, calls } = curveStore(LARGE_CURVE);
     await calibrateNprobes(store, queries, { ...base, knee: KNEE });
     assert.equal(calls.exact, queries.length);
     assert.equal(calls.maxInFlight, 1, 'parallel full scans starve live searches of disk and CPU');

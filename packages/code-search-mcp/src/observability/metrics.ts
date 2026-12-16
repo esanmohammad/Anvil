@@ -174,6 +174,7 @@ export const metrics = {
   indexChunks: registry.register(new Gauge('code_search_index_chunks_total', 'Indexed chunks by project + repo.')),
   indexAge: registry.register(new Gauge('code_search_index_age_seconds', 'Seconds since the last successful index, by project.')),
   vectorIndexUnindexedRows: registry.register(new Gauge('code_search_vector_index_unindexed_rows', 'Rows not yet folded into the vector index (brute-force scanned) by project.')),
+  sideQuarantinedRepos: registry.register(new Gauge('code_search_side_quarantined_repos', 'Repos held at their last published side-index state because their changes failed verification, by project (alert on > 0).')),
   vectorIndexGrowthRatio: registry.register(new Gauge('code_search_vector_index_growth_ratio', 'Rows written since the vector index was last trained / rows it was trained on, by project (retrains at CODE_SEARCH_VECTOR_RETRAIN_RATIO).')),
   errors: registry.register(new Counter('code_search_errors_total', 'Errors by kind.')),
 };

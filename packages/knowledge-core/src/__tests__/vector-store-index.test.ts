@@ -62,7 +62,7 @@ describe('VectorStore — scalar indexes + parallel graph lookup (read-perf)', (
       const db = await lancedb.connect(join(base, 'lancedb'));
       const tbl = await db.openTable('chunks');
       const cols = new Set((await tbl.listIndices()).flatMap((i: { columns?: string[] }) => i.columns ?? []));
-      for (const c of ['repoName', 'project', 'filePath', 'entityName', 'id']) {
+      for (const c of ['repoName', 'project', 'filePath', 'entityName', 'id', 'language']) {
         assert.ok(cols.has(c), `expected a scalar index on ${c}`);
       }
 

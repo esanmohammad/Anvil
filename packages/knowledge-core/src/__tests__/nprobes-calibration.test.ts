@@ -22,6 +22,9 @@ import {
 } from '@esankhan3/anvil-knowledge-core';
 import type { CodeChunk, KnowledgeConfig, RecallProbe } from '@esankhan3/anvil-knowledge-core';
 
+/** Same tolerance as vector-recall.ts: recall is a float average, so exactly 95% can land at 0.9499999999999998. */
+const EPS = 1e-9;
+
 const DIM = 16;
 const N = 3000;
 const CLUSTERS = 60;
@@ -86,10 +89,10 @@ describe('nprobes calibration', () => {
       const farQ = Array.from({ length: 40 }, far);
 
       const c = await calibrateNprobes(store, farQ, { k: 10, target: 0.95, maxNprobes: parts });
-      assert.ok(c.recall >= 0.95, `recall ${c.recall} below target`);
+      assert.ok(c.recall >= 0.95 - EPS, `recall ${c.recall} below target`);
       if (c.nprobes > 1) {
         const below = await calibrateNprobes(store, farQ, { k: 10, target: 0.95, maxNprobes: c.nprobes - 1 });
-        assert.ok(below.recall < 0.95, `${c.nprobes - 1} probes already reach the target`);
+        assert.ok(below.recall < 0.95 - EPS, `${c.nprobes - 1} probes already reach the target`);
       }
       const cIn = await calibrateNprobes(store, inData, { k: 10, target: 0.95, maxNprobes: parts });
       assert.ok(c.nprobes > cIn.nprobes, `far queries ${c.nprobes} vs in-data ${cIn.nprobes} probes`);
@@ -107,7 +110,7 @@ describe('nprobes calibration', () => {
       const first = await maintainVectorIndex(v, storage.blobs, { ...opts, rowsWritten: N });
       assert.ok(first?.nprobes && first.nprobes > 0, 'nprobes recorded');
       const recall = first?.calibratedRecall ?? 0;
-      assert.ok(recall >= KNEE.minRecall && (first?.calibrationReason !== 'target' || recall >= 0.95), `${first?.calibrationReason} at ${recall}`);
+      assert.ok(recall >= KNEE.minRecall - EPS && (first?.calibrationReason !== 'target' || recall >= 0.95 - EPS), `${first?.calibrationReason} at ${recall}`);
       assert.equal(first?.calibrationQueries, 40);
       assert.equal(first?.calibrationKey, 'knee-v1:sampled');
       assert.equal(first?.calibrationCurve?.find((p) => p.nprobes === first.nprobes)?.recall, recall);

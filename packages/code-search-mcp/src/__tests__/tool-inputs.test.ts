@@ -15,6 +15,8 @@ import { VectorStore, invalidateRetriever, resetLlmConfig, type CodeChunk } from
 import { handleGraphTool, registerGraphTools } from '../tools/graph.js';
 import { handleSearchTool, registerSearchTools } from '../tools/search.js';
 import { handleProfileTool } from '../tools/profile.js';
+import { handleFileTool } from '../tools/files.js';
+import { handleCommitTool } from '../tools/commits.js';
 import { resetServerConfig } from '../core/env-config.js';
 import { registry } from '../observability/metrics.js';
 import type { ServerContext } from '../server.js';
@@ -35,7 +37,7 @@ function ctx(indexReady = true): ServerContext {
     startedAt: 0,
     indexing: {
       status: 'idle', phase: null, message: null, percent: 0,
-      startedAt: null, error: null, lastSuccess: null, lastDurationMs: 0, history: [],
+      startedAt: null, error: null, lastSuccess: null, lastDurationMs: 0, failures: [], updates: [], lastChecked: { at: null, noChangeRunsSinceLastUpdate: 0 },
     },
   };
 }
@@ -117,6 +119,62 @@ describe('input validation', () => {
     const r: any = await handleProfileTool('get_repo_profile', {}, ctx());
     assert.equal(r?.isError, true);
   });
+
+  // File tools (CODE_SEARCH_FILE_TOOLS=1): the schema rejects before anything is read.
+  const fileCases: Array<[string, Record<string, unknown>, RegExp]> = [
+    ['read_file', {}, /Missing required argument "repo"/],
+    ['read_file', { repo: 'app' }, /Missing required argument "path"/],
+    ['read_file', { path: 'a.ts' }, /Missing required argument "repo"/],
+    ['read_file', { repo: 5, path: 'a.ts' }, /"repo" must be a string/],
+    ['read_file', { repo: ['app'], path: 'a.ts' }, /"repo" must be a string/],
+    ['read_file', { repo: '  ', path: 'a.ts' }, /"repo" must not be empty/],
+    ['read_file', { repo: 'app', path: 7 }, /"path" must be a string/],
+    ['read_file', { repo: 'app', path: '' }, /"path" must not be empty/],
+    ['read_file', { repo: 'app', path: 'a.ts', ref: 3 }, /"ref" must be a string/],
+    ['read_file', { repo: 'app', path: 'a.ts', ref: '' }, /"ref" must not be empty/],
+    ['read_file', { repo: 'app', path: 'a.ts', startLine: 0 }, /"startLine" must be at least 1/],
+    ['read_file', { repo: 'app', path: 'a.ts', startLine: '1' }, /"startLine" must be an integer/],
+    ['read_file', { repo: 'app', path: 'a.ts', endLine: 1.5 }, /"endLine" must be an integer/],
+    ['read_file', { repo: 'app', path: 'a.ts', endLine: 0 }, /"endLine" must be at least 1/],
+    ['list_tree', {}, /Missing required argument "repo"/],
+    ['list_tree', { repo: true }, /"repo" must be a string/],
+    ['list_tree', { repo: 'app', path: 1 }, /"path" must be a string/],
+    ['list_tree', { repo: 'app', depth: 0 }, /"depth" must be at least 1/],
+    ['list_tree', { repo: 'app', depth: 11 }, /"depth" must be at most 10/],
+    ['list_tree', { repo: 'app', depth: '2' }, /"depth" must be an integer/],
+    ['list_tree', { repo: 'app', maxEntries: 0 }, /"maxEntries" must be at least 1/],
+    ['list_tree', { repo: 'app', maxEntries: 10001 }, /"maxEntries" must be at most 10000/],
+    ['list_tree', { repo: 'app', includeFiles: 'yes' }, /"includeFiles" must be a boolean/],
+    ['list_tree', { repo: 'app', includeDirectories: 0 }, /"includeDirectories" must be a boolean/],
+    ['list_tree', { repo: 'app', ref: ['main'] }, /"ref" must be a string/],
+    ['list_tree', { repo: 'app', ref: '' }, /"ref" must not be empty/],
+    ['list_commits', {}, /Missing required argument "repo"/],
+    ['list_commits', { repo: 5 }, /"repo" must be a string/],
+    ['list_commits', { repo: 'app', ref: 3 }, /"ref" must be a string/],
+    ['list_commits', { repo: 'app', since: '' }, /"since" must not be empty/],
+    ['list_commits', { repo: 'app', until: 7 }, /"until" must be a string/],
+    ['list_commits', { repo: 'app', author: '' }, /"author" must not be empty/],
+    ['list_commits', { repo: 'app', query: [] }, /"query" must be a string/],
+    ['list_commits', { repo: 'app', path: 4 }, /"path" must be a string/],
+    ['list_commits', { repo: 'app', perPage: 0 }, /"perPage" must be at least 1/],
+    ['list_commits', { repo: 'app', perPage: 101 }, /"perPage" must be at most 100/],
+    ['list_commits', { repo: 'app', page: 0 }, /"page" must be at least 1/],
+    ['list_commits', { repo: 'app', page: 1001 }, /"page" must be at most 1000/],
+  ];
+  for (const [name, args, re] of fileCases) {
+    it(`${name} ${JSON.stringify(args)} → isError`, async () => {
+      const stashFlag = process.env.CODE_SEARCH_FILE_TOOLS;
+      process.env.CODE_SEARCH_FILE_TOOLS = '1';
+      try {
+        const r: any = name === 'list_commits' ? await handleCommitTool(name, args, ctx()) : await handleFileTool(name, args, ctx());
+        assert.equal(r?.isError, true, text(r));
+        assert.match(text(r), re);
+      } finally {
+        if (stashFlag === undefined) delete process.env.CODE_SEARCH_FILE_TOOLS;
+        else process.env.CODE_SEARCH_FILE_TOOLS = stashFlag;
+      }
+    });
+  }
 });
 
 describe('search_exact without an embedder', () => {

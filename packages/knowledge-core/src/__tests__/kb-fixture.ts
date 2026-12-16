@@ -2,7 +2,7 @@
  * Shared fixture for indexing integration tests: a temp workspace of git
  * repos, a data dir (CODE_SEARCH_DATA_DIR), and a local OpenAI-compatible
  * embedding stub (deterministic vector per model + text) that counts embedded texts
- * and can refuse inputs the way the Brevo LiteLLM gateway's guardrails do.
+ * and can refuse inputs the way an LLM gateway's content guardrails do.
  * Drives the real buildKB + embedChunks and a real LanceDB table.
  */
 

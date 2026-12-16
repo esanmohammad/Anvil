@@ -9,7 +9,29 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import type { KnowledgeConfig } from '@esankhan3/anvil-knowledge-core';
-import { searchHostConfig, searchHostEnv } from '../server.js';
+import { searchHostConfig, searchHostEnv, searchHostLimits } from '../server.js';
+
+describe('searchHostLimits', () => {
+  it('defaults to 32 searches at once, 8 of them vector queries (the values before the setting existed)', () => {
+    assert.deepEqual(searchHostLimits({}), { maxQueries: 32, maxVectorQueries: 8 });
+  });
+
+  it('takes CODE_SEARCH_SEARCH_HOST_MAX_QUERIES and CODE_SEARCH_SEARCH_HOST_VECTOR_QUERIES', () => {
+    assert.deepEqual(searchHostLimits({ CODE_SEARCH_SEARCH_HOST_MAX_QUERIES: '48', CODE_SEARCH_SEARCH_HOST_VECTOR_QUERIES: '16' }), { maxQueries: 48, maxVectorQueries: 16 });
+    assert.deepEqual(searchHostLimits({ CODE_SEARCH_SEARCH_HOST_VECTOR_QUERIES: '12' }), { maxQueries: 32, maxVectorQueries: 12 });
+  });
+
+  it('uses the default for a value that is not a positive integer', () => {
+    for (const bad of ['', '0', '-4', '1.5', 'sixteen', '1e400']) {
+      assert.deepEqual(searchHostLimits({ CODE_SEARCH_SEARCH_HOST_MAX_QUERIES: bad, CODE_SEARCH_SEARCH_HOST_VECTOR_QUERIES: bad }), { maxQueries: 32, maxVectorQueries: 8 }, bad);
+    }
+  });
+
+  it('lowers a vector limit above the total to the total', () => {
+    assert.deepEqual(searchHostLimits({ CODE_SEARCH_SEARCH_HOST_MAX_QUERIES: '6' }), { maxQueries: 6, maxVectorQueries: 6 });
+    assert.deepEqual(searchHostLimits({ CODE_SEARCH_SEARCH_HOST_MAX_QUERIES: '10', CODE_SEARCH_SEARCH_HOST_VECTOR_QUERIES: '24' }), { maxQueries: 10, maxVectorQueries: 10 });
+  });
+});
 
 describe('searchHostEnv', () => {
   it('adds MALLOC_ARENA_MAX=8 to a copy of the environment', () => {

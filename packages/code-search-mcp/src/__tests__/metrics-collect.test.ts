@@ -9,6 +9,7 @@ import assert from 'node:assert/strict';
 import { rmSync } from 'node:fs';
 import { getBlobStore } from '@esankhan3/anvil-knowledge-core';
 import { collectIndexMetrics } from '../server.js';
+import { handleIndexTool } from '../tools/index-tools.js';
 import { registry } from '../observability/metrics.js';
 import { tmp } from './_harness.js';
 
@@ -51,6 +52,42 @@ describe('collectIndexMetrics', () => {
     assert.doesNotMatch(out, /code_search_vector_index_growth_ratio\{/);
     assert.doesNotMatch(out, /repo="b"/);
     assert.match(out, /^code_search_index_chunks_total\{project="p",repo="a"\} 4$/m);
+  });
+
+  it('reports the side index\'s quarantined repos, only with the side index on', async () => {
+    const blobs = getBlobStore('q', KC);
+    await blobs.putJson('index_stats.json', { repos: [], lastIndexed: new Date().toISOString() });
+    const entry = { firstFailedAt: new Date().toISOString(), lastFailedAt: new Date().toISOString(), failures: 1, lastGoodCommit: null, reason: 'id x: column content differs' };
+    await blobs.putJson('side_manifest.json', {
+      format: 1, generation: 3, publishedAt: new Date().toISOString(),
+      main: { version: 1, versionTime: new Date().toISOString(), rows: 0, deletedRows: 0 },
+      side: { version: 1, versionTime: new Date().toISOString(), rows: 0 },
+      prev: null, commits: {}, foldEpoch: 0, lastFoldAt: null, vectorIndex: null, blocked: {},
+      quarantine: { r1: entry, r2: entry },
+    });
+    await collectIndexMetrics('q', KC);
+    assert.doesNotMatch(registry.render(), /code_search_side_quarantined_repos\{/);
+    process.env.CODE_SEARCH_SIDE_INDEX = '1';
+    try {
+      await collectIndexMetrics('q', KC);
+      assert.match(registry.render(), /^code_search_side_quarantined_repos\{project="q"\} 2$/m);
+    } finally { delete process.env.CODE_SEARCH_SIDE_INDEX; }
+  });
+
+  it('an unreadable side manifest leaves only the quarantine unknown: other gauges and index_status still work', async () => {
+    const blobs = getBlobStore('u', KC);
+    await blobs.putJson('index_stats.json', { repos: [{ name: 'a', chunkCount: 3, language: 'ts' }], totalChunks: 3, embeddingProvider: 'ollama', lastIndexed: new Date().toISOString() });
+    await blobs.putJson('side_manifest.json', { format: 9 });
+    process.env.CODE_SEARCH_SIDE_INDEX = '1';
+    try {
+      await collectIndexMetrics('u', KC);
+      const out = registry.render();
+      assert.match(out, /^code_search_index_chunks_total\{project="u",repo="a"\} 3$/m);
+      assert.doesNotMatch(out, /code_search_side_quarantined_repos\{project="u"\}/);
+      const r = await handleIndexTool('index_status', {}, { projectName: 'u' } as never);
+      assert.ok(!(r as { isError?: boolean }).isError, JSON.stringify(r));
+      assert.match((r as { content: Array<{ text: string }> }).content[0].text, /Quarantined repos: unknown/);
+    } finally { delete process.env.CODE_SEARCH_SIDE_INDEX; }
   });
 
   it('declares no metric that nothing records', () => {

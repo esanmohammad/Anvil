@@ -133,6 +133,13 @@ export interface VectorIndexHealth {
    *  (`<method>:real-<hash>` or `<method>:sampled`). Absent on records from
    *  before the knee method. */
   calibrationKey?: string;
+  /** Side index only: rows deleted from the table since the last training
+   *  (for information; deletes never count toward a retrain). */
+  rowsDeletedSinceTrain?: number;
+  /** Side index only: since when a due retrain / calibration has waited for
+   *  the heavy window. */
+  retrainDeferredSince?: string;
+  calibrationDeferredSince?: string;
   checkedAt: string;
   lastError?: string;
 }

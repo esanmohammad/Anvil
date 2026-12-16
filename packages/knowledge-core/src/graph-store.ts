@@ -73,6 +73,10 @@ export interface GraphStore {
   neighborEdges(keys: string[], direction: GraphDirection, types: string[] | undefined, limit: number): Array<[string, string]>;
   labelsOf(keys: string[]): Map<string, string>;
   nodeTypes(keys: string[]): Map<string, string>;
+  /** The commit each of `repos` was graphed at (`repo_commits`, written in the
+   *  same transaction as the graph). A repo the file has no row for is absent
+   *  — also every repo of a file or store that predates the table. */
+  repoCommits(repos: string[]): Map<string, string>;
   searchNodes(
     f: { name?: string; type?: string; file?: string; repo?: string; minDegree?: number },
     limit: number,
@@ -133,6 +137,10 @@ function loadDriver(): Promise<Opener | null> {
 // `workspace-dep` ones included), NULL on repo-graph edges: the updater
 // replaces exactly that set. idx_nodes_repo, idx_edges_crossrepo (source_repo)
 // and idx_edges_target_repo serve its per-repo deletes.
+// repo_commits holds the commit each repo's graph was built from; every writer
+// replaces it inside the transaction (or the file) that writes the graph, so
+// it can never disagree with the nodes it describes. Files written before it
+// existed have no such table (the updater adds it; readers feature-detect).
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS nodes (
   key TEXT PRIMARY KEY, key_tail TEXT, repo TEXT, file TEXT, label TEXT, type TEXT, degree INTEGER, attrs TEXT
@@ -152,6 +160,7 @@ CREATE INDEX IF NOT EXISTS idx_edges_crossrepo ON edges(source_repo, target_repo
 CREATE INDEX IF NOT EXISTS idx_edges_target_repo ON edges(target_repo);
 CREATE INDEX IF NOT EXISTS idx_edges_cross     ON edges(cross_repo) WHERE cross_repo IS NOT NULL;
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT);
+CREATE TABLE IF NOT EXISTS repo_commits (repo TEXT PRIMARY KEY, commit_sha TEXT NOT NULL);
 `;
 /** meta `schemaVersion`: the file has everything above (`nodes_fts` only when
  *  the driver could build it). Absent: written before versioning — readers
@@ -173,6 +182,14 @@ function writeMeta(db: SqliteDb, nodeCount: number): void {
   const set = db.prepare('INSERT OR REPLACE INTO meta(k,v) VALUES(?,?)');
   set.run('nodeCount', String(nodeCount));
   set.run('schemaVersion', SCHEMA_VERSION);
+}
+
+/** Replace the whole `repo_commits` table: the file then lists exactly the repos given. */
+function writeRepoCommits(db: SqliteDb, commits: ReadonlyMap<string, string>): void {
+  db.exec('CREATE TABLE IF NOT EXISTS repo_commits (repo TEXT PRIMARY KEY, commit_sha TEXT NOT NULL)');
+  db.exec('DELETE FROM repo_commits');
+  const ins = db.prepare('INSERT OR REPLACE INTO repo_commits(repo, commit_sha) VALUES(?, ?)');
+  for (const [repo, sha] of commits) ins.run(repo, sha);
 }
 
 /** A full rebuild writes here, next to the live file, and then
@@ -233,7 +250,7 @@ function indexLabels(db: SqliteDb): void {
 /** Stream the in-memory graph into a fresh sqlite db, swapped in for the live
  *  one once complete. Returns false if no driver is available (caller falls
  *  back to the JSON write). */
-export async function writeSystemGraphSqlite(basePath: string, graph: GraphIterable): Promise<boolean> {
+export async function writeSystemGraphSqlite(basePath: string, graph: GraphIterable, commits?: ReadonlyMap<string, string>): Promise<boolean> {
   const open = await loadDriver();
   if (!open) return false;
   const dbPath = systemGraphSqlitePath(basePath);
@@ -272,6 +289,7 @@ export async function writeSystemGraphSqlite(basePath: string, graph: GraphItera
       );
     });
     writeMeta(db, nodeCount);
+    if (commits) writeRepoCommits(db, commits);
     indexLabels(db);
     db.exec('COMMIT');
   } catch (err) {
@@ -306,6 +324,8 @@ export interface SystemGraphSqliteWriter {
   addRepoGraph(repoName: string, graph: RepoGraphInput): void;
   /** Insert cross-repo edges + synthetic endpoints (mirrors addCrossRepoEdges). */
   addCrossRepoEdges(edges: CrossEdgeInput[]): void;
+  /** The commit each repo's graph was built from; replaces any earlier call. Before `finalize`. */
+  setRepoCommits(commits: ReadonlyMap<string, string>): void;
   /** Backfill node degrees, write meta, build the label index, close, and
    *  rename the file over the live one. */
   finalize(): { nodeCount: number; edgeCount: number };
@@ -391,6 +411,7 @@ export async function createSystemGraphSqliteWriter(basePath: string): Promise<S
   return {
     addRepoGraph(repoName, graph) { inTransaction(() => insertRepoGraph(sink, repoName, graph)); },
     addCrossRepoEdges(edges) { inTransaction(() => insertCrossRepoEdges(sink, edges)); },
+    setRepoCommits(commits) { inTransaction(() => writeRepoCommits(db, commits)); },
 
     finalize() {
       db.exec('BEGIN');
@@ -435,6 +456,9 @@ export interface SystemGraphSqliteUpdater {
   /** Drop every cross-repo edge and `external` endpoint node, then insert `edges`
    *  as {@link SystemGraphSqliteWriter.addCrossRepoEdges}. */
   replaceCrossRepoEdges(edges: CrossEdgeInput[]): void;
+  /** Replace `repo_commits` with these (the commit each repo's graph was built
+   *  from), in the same transaction. Any time before `finalize`. */
+  setRepoCommits(commits: ReadonlyMap<string, string>): void;
   /** Recount degrees of the nodes whose edges changed, write meta, commit,
    *  checkpoint the WAL into the file (waiting up to 5 s for readers) and close. */
   finalize(): { nodeCount: number; edgeCount: number };
@@ -540,6 +564,10 @@ export async function openSystemGraphSqliteUpdater(basePath: string): Promise<Sy
       });
     },
 
+    setRepoCommits(commits) {
+      run(step, () => writeRepoCommits(db, commits)); // any step: the order above is about the graph rows
+    },
+
     finalize() {
       return run(3, () => {
         const nonContains = "(type IS NULL OR type <> 'contains')";
@@ -607,6 +635,8 @@ class SqliteGraphStore implements GraphStore {
   /** Files written before it existed have no `nodes_fts`, and a driver without
    *  FTS5 / trigram can't read it: fuzzy matching scans those (bounded by its limit). */
   private readonly hasFts: boolean;
+  /** Files written before it existed have no `repo_commits`: no repo has a commit. */
+  private readonly hasRepoCommits: boolean;
 
   constructor(private db: SqliteDb) {
     const cols = db.prepare('PRAGMA table_info(edges)').all().map((c) => c.name as string);
@@ -614,6 +644,7 @@ class SqliteGraphStore implements GraphStore {
     this.hasKeyTail = db.prepare('PRAGMA table_info(nodes)').all().some((c) => c.name === 'key_tail');
     this.hasRegexp = this.registerRegexp();
     this.hasFts = this.canReadFts();
+    this.hasRepoCommits = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'repo_commits'").get() !== undefined;
   }
 
   private canReadFts(): boolean {
@@ -714,7 +745,9 @@ class SqliteGraphStore implements GraphStore {
     const out: string[] = [];
     const ent = entity ? ' AND substr(key, -length(?)) = ?' : '';
     // Keys under a file sort between `<prefix>::` and `<prefix>:;` (';' follows ':').
-    const stmt = this.db.prepare(`SELECT key FROM nodes WHERE repo = ? AND (key = ? OR (key >= ? AND key < ?))${ent} LIMIT 2000`);
+    // `+repo` keeps the planner on the key range: with a plain `repo = ?` it reads every node of the repo.
+    // ORDER BY rowid keeps the order (and the LIMIT's cut) that scan gave: the order the nodes were written.
+    const stmt = this.db.prepare(`SELECT key FROM nodes WHERE +repo = ? AND (key = ? OR (key >= ? AND key < ?))${ent} ORDER BY rowid LIMIT 2000`);
     for (const file of files) {
       const prefix = `${repo}::${file}`;
       const params: unknown[] = [repo, prefix, `${prefix}::`, `${prefix}:;`];
@@ -809,6 +842,17 @@ class SqliteGraphStore implements GraphStore {
       const ph = batch.map(() => '?').join(',');
       for (const r of this.db.prepare(`SELECT key, type FROM nodes WHERE key IN (${ph})`).all(...batch)) {
         m.set(r.key as string, (r.type as string) || '');
+      }
+    }
+    return m;
+  }
+
+  repoCommits(repos: string[]): Map<string, string> {
+    const m = new Map<string, string>();
+    if (!this.hasRepoCommits) return m;
+    for (const batch of chunked(repos)) {
+      for (const r of this.db.prepare(`SELECT repo, commit_sha FROM repo_commits WHERE repo IN (${placeholders(batch.length)})`).all(...batch)) {
+        m.set(r.repo as string, r.commit_sha as string);
       }
     }
     return m;
@@ -968,6 +1012,8 @@ class JsonGraphStore implements GraphStore {
     for (const n of this.nodes) if (want.has(n.key)) m.set(n.key, n.attributes?.type ?? '');
     return m;
   }
+  /** The legacy JSON graph records no commits. */
+  repoCommits(): Map<string, string> { return new Map(); }
   private degree(): Map<string, number> {
     if (this.degreeCache) return this.degreeCache;
     const d = new Map<string, number>();

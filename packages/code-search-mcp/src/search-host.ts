@@ -16,7 +16,7 @@ import { startSearchHost, type KnowledgeConfig, type SearchHost, type SearchHost
 import { getComponentLogger } from './observability/logger.js';
 
 export type PrimaryToSearchHost =
-  | { type: 'start'; socketPath: string; config: KnowledgeConfig }
+  | { type: 'start'; socketPath: string; config: KnowledgeConfig; limits: { maxQueries: number; maxVectorQueries: number } }
   | { type: 'refresh'; id: number }
   | { type: 'stats'; id: number };
 
@@ -33,9 +33,11 @@ let host: SearchHost | undefined;
 
 process.on('message', (msg: PrimaryToSearchHost) => {
   if (msg.type === 'start') {
-    startSearchHost({ socketPath: msg.socketPath, config: msg.config, log: (m) => log.info(m) }).then(
+    startSearchHost({ socketPath: msg.socketPath, config: msg.config, ...msg.limits, log: (m) => log.info(m) }).then(
       (h) => {
         host = h;
+        const { queries, vectorQueries } = h.stats().limits;
+        log.info(`Search host runs at most ${queries} searches at once, ${vectorQueries} of them vector queries`);
         send({ type: 'listening' });
       },
       (err: unknown) => {

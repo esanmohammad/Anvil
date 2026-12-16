@@ -1,7 +1,7 @@
 {
   "name": "@esankhan3/code-search-mcp",
-  "version": "1.1.12",
-  "description": "MCP server for multi-repo code search \u2014 GitHub org or local path, zero config",
+  "version": "2.0.0",
+  "description": "MCP server for multi-repo code search — GitHub org or local path, zero config",
   "type": "module",
   "license": "MIT",
   "bin": {
@@ -24,7 +24,8 @@
   },
   "dependencies": {
     "@esankhan3/anvil-agent-core": "^0.5.4",
-    "@esankhan3/anvil-knowledge-core": "^0.4.20",
+    "@esankhan3/anvil-knowledge-core": "^1.0.0",
+    "@grpc/grpc-js": "1.14.7",
     "@modelcontextprotocol/node": "^2.0.0",
     "@modelcontextprotocol/server": "^2.0.0"
   },

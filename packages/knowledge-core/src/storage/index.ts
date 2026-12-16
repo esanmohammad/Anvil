@@ -12,6 +12,7 @@ export type {
   VectorIndexType,
   VectorIndexBuildResult,
   VectorIndexState,
+  FileChunkRange,
 } from './ports.js';
 export { FsBlobStore } from './fs-blob-store.js';
 export { MongoBlobStore, closeMongoClients } from './mongo-blob-store.js';

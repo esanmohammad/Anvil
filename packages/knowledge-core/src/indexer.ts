@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, rmSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, rmSync } from 'node:fs';
 import { join, basename } from 'node:path';
 import { tmpdir } from 'node:os';
 
@@ -11,6 +11,8 @@ import { contentHash, splitIdentifiers } from './vector-store.js';
 import { cosineSimilarity } from './query-router.js';
 import { FsBlobStore } from './storage/fs-blob-store.js';
 import { traceMemory } from './memory-trace.js';
+import { writeWarmupSet } from './warmup-set.js';
+import type { OptimizeStats, VectorStore } from './vector-store.js';
 import { ProjectGraphBuilder } from '@esankhan3/anvil-knowledge-core';
 import { correlateCrossRepoEdges, CROSS_REPO_SIGNALS_VERSION } from './cross-repo-detector.js';
 import { getWorkingTreeStateAsync, sameWorkingTreeState } from './git-diff.js';
@@ -23,6 +25,7 @@ import type { CodeChunk, IndexStats, WorkspaceMap, GraphifyOutput } from '@esank
 import { profileProject, loadAllProfiles } from '@esankhan3/anvil-knowledge-core';
 import { inferServiceMesh } from '@esankhan3/anvil-knowledge-core';
 import { CHUNK_ID_VERSION } from './chunker.js';
+import { SOURCE_SET_VERSION } from './file-walker.js';
 import { createQueryRouter } from '@esankhan3/anvil-knowledge-core';
 import { iterateChunksFile } from './chunks-io.js';
 import {
@@ -34,6 +37,10 @@ import type { SystemGraphSqliteUpdater } from './graph-store.js';
 import { resolveIndexConcurrency, runReposPooled } from './index-pool.js';
 import { processRepoPipeline, getRepoSha, getRepoShaAsync, getRemoteShaAsync, readRepoIndexMeta } from './repo-pipeline.js';
 import type { RepoJob, RepoResult, RepoIndexMeta } from './repo-pipeline.js';
+import { putJsonAtomically, sideIndexOn } from './side-index/manifest.js';
+import { retireSideIndexIfPresent, runSideIndex } from './side-index/side-run.js';
+import type { SideRunOutcome } from './side-index/side-run.js';
+import { bindReader, currentSnapshot, snapshotFingerprint } from './side-index/snapshot.js';
 
 // ---------------------------------------------------------------------------
 // SHA-based staleness detection
@@ -118,7 +125,16 @@ export interface BuildKBResult {
   chunksPath: string;
 }
 
+/** One index run's counters, for the summary line logged at the end of embedChunks. */
+interface RunTrace {
+  label: string;
+  start: number;
+  changedRepos: number;
+  bumps: number;
+}
+
 export class KnowledgeIndexer {
+  private run: RunTrace | null = null;
 
   // ---------------------------------------------------------------------------
   // BUILD KB — fast, static, no embedding. Profiles + chunks + graphs + edges.
@@ -137,6 +153,8 @@ export class KnowledgeIndexer {
     const log = opts?.onProgress ?? (() => {});
     const report = opts?.onDetailedProgress ?? (() => {});
     const startTime = Date.now();
+    const run: RunTrace = { label: project, start: startTime, changedRepos: 0, bumps: 0 };
+    this.run = run;
     const storage = resolveStorage(project, config);
     const basePath = storage.basePath;
     mkdirSync(basePath, { recursive: true });
@@ -150,12 +168,15 @@ export class KnowledgeIndexer {
     // processes (~0.2 s for the working-tree listings on a large checkout), so
     // checks run concurrently — sequentially they cost ~0.2 s × repos on every
     // cycle, a minute at a few hundred repos, even when nothing changed.
-    const checkRepo = async (repo: (typeof repos)[number]): Promise<{ meta: RepoIndexMeta; sha: string; hasArtifacts: boolean } | null> => {
+    // Each repo's commit as read from the path this run pinned (run_pins.json).
+    const pins = new Map<string, string>();
+    const checkRepo = async (repo: (typeof repos)[number]): Promise<{ meta: RepoIndexMeta; sha: string; hasArtifacts: boolean; sourceSetOnly: boolean } | null> => {
       // Remote repos: compare the ls-remote HEAD sha — unchanged repos never clone.
       const [currentSha, meta] = await Promise.all([
         repo.cloneUrl ? getRemoteShaAsync(repo.cloneUrl) : getRepoShaAsync(repo.path),
         readRepoIndexMeta(basePath, repo.name, storage.blobs),
       ]);
+      if (currentSha) pins.set(repo.name, currentSha);
       if (!meta || !currentSha || meta.lastIndexedSha !== currentSha) return null;
       // Unchanged = same HEAD AND (local checkouts) the same uncommitted edits
       // as last indexed — saved-but-uncommitted work must still be picked up.
@@ -169,20 +190,37 @@ export class KnowledgeIndexer {
       const signals = await storage.blobs
         .getJson<CrossRepoSignals>(`${repo.name}/signals.json`)
         .catch(() => null);
-      const hasArtifacts =
+      // Indexed under another set of indexable files: one full walk picks up
+      // files that became indexable without being edited (SOURCE_SET_VERSION).
+      const artifactsCurrent =
         meta.chunkIdVersion === CHUNK_ID_VERSION &&
         (await storage.blobs.exists(`${repo.name}/graph.json`)) &&
         signals?.version === CROSS_REPO_SIGNALS_VERSION;
-      return { meta, sha: currentSha, hasArtifacts };
+      const sourceSetCurrent = (meta.sourceSetVersion ?? 1) === SOURCE_SET_VERSION;
+      return { meta, sha: currentSha, hasArtifacts: artifactsCurrent && sourceSetCurrent, sourceSetOnly: artifactsCurrent && !sourceSetCurrent };
     };
-    const checks = opts?.force
-      ? repos.map(() => null)
+    const checks = await traceMemory('repo checks', log, async () => opts?.force
+      ? await runReposPooled(repos, {
+          concurrency: resolveIndexConcurrency(repos.length),
+          workerUrl: null,
+          inThread: async (repo): Promise<null> => {
+            const sha = repo.cloneUrl ? null : await getRepoShaAsync(repo.path);
+            if (sha) pins.set(repo.name, sha);
+            return null;
+          },
+          toMessage: () => null,
+        })
       : await runReposPooled(repos, {
           concurrency: resolveIndexConcurrency(repos.length),
           workerUrl: null,
           inThread: checkRepo,
           toMessage: () => null,
-        });
+        }));
+    try {
+      await storage.blobs.putJson('run_pins.json', { startedAt: new Date(startTime).toISOString(), pins: Object.fromEntries(pins) });
+    } catch (err) {
+      log(`Warning: could not write run_pins.json: ${err instanceof Error ? err.message : String(err)}`);
+    }
     repos.forEach((repo, i) => {
       const check = checks[i];
       if (check?.hasArtifacts) {
@@ -191,7 +229,8 @@ export class KnowledgeIndexer {
         log(`Skipping ${repo.name} — unchanged (${check.sha.slice(0, 7)})`);
       } else {
         reposToIndex.push(repo);
-        if (check) log(`Re-indexing ${repo.name} — unchanged but stored graph/signals missing or outdated (pre-upgrade index)`);
+        if (check?.sourceSetOnly) log(`Re-indexing ${repo.name} — indexable file types changed (source set v${check.meta.sourceSetVersion ?? 1} → v${SOURCE_SET_VERSION}): one full walk for newly indexable files`);
+        else if (check) log(`Re-indexing ${repo.name} — unchanged but stored graph/signals missing or outdated (pre-upgrade index)`);
       }
     });
 
@@ -206,6 +245,8 @@ export class KnowledgeIndexer {
       .map((r) => r.name)
       .filter((n) => n && n !== '.' && n !== '..' && !/[\\/]/.test(n) && !currentRepoNames.has(n));
 
+    run.changedRepos = reposToIndex.length;
+
     if (reposToIndex.length === 0 && removedRepos.length === 0) {
       log('All repos up to date — nothing to build.');
       report({ phase: 'done', message: 'All repos up to date', percent: 100, etaSeconds: 0, skippedRepos });
@@ -218,14 +259,14 @@ export class KnowledgeIndexer {
       report({ phase: 'profiling', message: `Profiling ${repos.length} repos with LLM...`, percent: 3, etaSeconds: -1, reposTotal: repos.length, reposProcessed: 0 });
       log(`Profiling ${repos.length} repos with LLM...`);
       try {
-        const profiles = await profileProject(project, repos, {
+        const profiles = await traceMemory('profiling', log, () => profileProject(project, repos, {
           force: opts?.force,
           config,
           onProgress: (m) => {
             log(m);
             report({ phase: 'profiling', message: m, percent: 5, etaSeconds: -1 });
           },
-        });
+        }));
         log(`Profiled ${profiles.length} repos`);
       } catch (err) {
         const errMsg = err instanceof Error ? err.message : String(err);
@@ -259,7 +300,7 @@ export class KnowledgeIndexer {
     // change, in one transaction readers don't see until it commits — so the
     // graph's cost tracks the change, not the corpus. Forced runs rebuild; a
     // failed update falls back to a rebuild from the stored per-repo graphs.
-    let graphUpdater: SystemGraphSqliteUpdater | null = opts?.force ? null : await openSystemGraphSqliteUpdater(basePath);
+    let graphUpdater: SystemGraphSqliteUpdater | null = opts?.force ? null : await traceMemory('graph update (open)', log, () => openSystemGraphSqliteUpdater(basePath));
     let graphUpdateFailed = false;
     const graphUpdateFailure = (e: unknown) => {
       if (!graphUpdateFailed) log(`Warning: in-place graph update failed (${e instanceof Error ? e.message : e}); rebuilding the system graph`);
@@ -301,7 +342,7 @@ export class KnowledgeIndexer {
     report({ phase: 'chunking', message: `Chunking + graphing ${jobs.length} repos (×${concurrency})...`, percent: 15, etaSeconds: -1, reposTotal: repos.length, reposProcessed: 0, skippedRepos });
 
     let processed = 0;
-    await runReposPooled<RepoJob, RepoResult>(jobs, {
+    await traceMemory('chunk and AST', log, () => runReposPooled<RepoJob, RepoResult>(jobs, {
       concurrency,
       workerUrl,
       log,
@@ -324,7 +365,7 @@ export class KnowledgeIndexer {
           report({ phase: 'graphing', message: `Processed ${processed}/${jobs.length} repos`, percent: Math.round(15 + (processed / jobs.length) * 50), etaSeconds: -1 });
         }
       },
-    });
+    }));
     // Skipped repos: their per-repo graphs were persisted when they were last
     // indexed — a rebuild streams each into the system-graph writer (one at a
     // time, the graph never accumulates); an in-place update already has them.
@@ -368,23 +409,25 @@ export class KnowledgeIndexer {
     const legacyTotals = await splitLegacyChunks(storage.blobs, basePath, needPrevious);
     if (legacyTotals.size > 0) log(`Split ${legacyTotals.size} repos out of the project-wide ${LEGACY_CHUNKS_KEY}`);
     const repoTotals = new Map<string, RepoChunkTotals>();
-    for (const [name, r] of repoChunkResults) {
-      let carryForward: { prevPath: string; keep: (c: CodeChunk) => boolean } | undefined;
-      if (!r.shardComplete && (await storage.blobs.exists(repoChunksKey(name)))) {
-        // Pull the previous file to local scratch first — putNdjson overwrites
-        // the blob (Mongo deletes the GridFS file before upload), so reading
-        // and writing the same key concurrently would corrupt or truncate it.
-        const prevPath = join(basePath, name, 'chunks.prev.ndjson');
-        mkdirSync(join(basePath, name), { recursive: true });
-        await storage.blobs.getBytes(repoChunksKey(name), { toFile: prevPath });
-        const changed = new Set(r.changedFiles);
-        carryForward = { prevPath, keep: (c) => c.filePath in r.fileIndex && !changed.has(c.filePath) };
+    await traceMemory('save chunks', log, async () => {
+      for (const [name, r] of repoChunkResults) {
+        let carryForward: { prevPath: string; keep: (c: CodeChunk) => boolean } | undefined;
+        if (!r.shardComplete && (await storage.blobs.exists(repoChunksKey(name)))) {
+          // Pull the previous file to local scratch first — putNdjson overwrites
+          // the blob (Mongo deletes the GridFS file before upload), so reading
+          // and writing the same key concurrently would corrupt or truncate it.
+          const prevPath = join(basePath, name, 'chunks.prev.ndjson');
+          mkdirSync(join(basePath, name), { recursive: true });
+          await storage.blobs.getBytes(repoChunksKey(name), { toFile: prevPath });
+          const changed = new Set(r.changedFiles);
+          carryForward = { prevPath, keep: (c) => c.filePath in r.fileIndex && !changed.has(c.filePath) };
+        }
+        const merged = await mergeShardsToChunks(r.shardPath ? [r.shardPath] : [], storage.blobs, repoChunksKey(name), carryForward);
+        if (carryForward) { try { rmSync(carryForward.prevPath, { force: true }); } catch { /* scratch */ } }
+        repoTotals.set(name, { chunks: merged.kept, tokens: merged.tokens });
       }
-      const merged = await mergeShardsToChunks(r.shardPath ? [r.shardPath] : [], storage.blobs, repoChunksKey(name), carryForward);
-      if (carryForward) { try { rmSync(carryForward.prevPath, { force: true }); } catch { /* scratch */ } }
-      repoTotals.set(name, { chunks: merged.kept, tokens: merged.tokens });
-    }
-    for (const sp of shardPaths) { try { rmSync(sp, { force: true }); } catch { /* ok */ } }
+      for (const sp of shardPaths) { try { rmSync(sp, { force: true }); } catch { /* ok */ } }
+    });
     // Every current repo has its own file now; the legacy one is no longer read.
     if (await storage.blobs.exists(LEGACY_CHUNKS_KEY)) {
       let allSplit = true;
@@ -411,108 +454,123 @@ export class KnowledgeIndexer {
     report({ phase: 'graphing', message: 'Detecting cross-repo edges...', percent: 70, etaSeconds: -1 });
     let crossRepoEdgeCount = 0;
     const hasWorkspaces = workspaceMaps.size > 0;
-    if (repos.length > 1 || hasWorkspaces) {
-      const signalsMap = new Map<string, CrossRepoSignals>();
-      for (const r of repos) {
-        try {
-          const sig = await storage.blobs.getJson<CrossRepoSignals>(`${r.name}/signals.json`);
-          if (sig) signalsMap.set(r.name, sig);
-        } catch { /* a repo without signals just contributes no edges this cycle */ }
-      }
-      const crossEdges = correlateCrossRepoEdges(signalsMap, workspaceMaps);
-      for (const e of crossEdges) allCrossEdges.push(e); // spread overflows the stack past ~100k edges
-      if (graphWriter) graphWriter.addCrossRepoEdges(crossEdges);
-      else if (graphBuilder) graphBuilder.addCrossRepoEdges(crossEdges);
-      crossRepoEdgeCount = crossEdges.length;
-      log(`Detected ${crossEdges.length} cross-repo edges (signals from ${signalsMap.size}/${repos.length} repos)`);
-    }
-
-    // 8. LLM Service Mesh Inference (WS-2) — skipped if LLM_MODE=none
-    if (isLlmAvailable()) {
-      report({ phase: 'service-mesh', message: 'Inferring service mesh from profiles...', percent: 80, etaSeconds: -1 });
-      try {
-        const profiles = await loadAllProfiles(project, config);
-        if (profiles.length > 0) {
-          log(`Inferring service mesh from ${profiles.length} profiles...`);
-          const meshEdges = await inferServiceMesh(profiles, {
-            onProgress: (m) => {
-              log(m);
-              report({ phase: 'service-mesh', message: m, percent: 82, etaSeconds: -1 });
-            },
-            knownEdges: allCrossEdges, // the code-signal edges above
-            blobs: storage.blobs,
-          });
-          if (meshEdges.length > 0) {
-            for (const e of meshEdges) allCrossEdges.push(e);
-            if (graphWriter) graphWriter.addCrossRepoEdges(meshEdges);
-            else if (graphBuilder) graphBuilder.addCrossRepoEdges(meshEdges);
-            crossRepoEdgeCount += meshEdges.length;
-            log(`Service mesh: ${meshEdges.length} edges inferred`);
-          }
-        } else {
-          log('No profiles found — skipping service mesh inference');
-        }
-      } catch (err) {
-        log(`Warning: Service mesh inference failed (non-fatal): ${err}`);
-      }
-    } else {
-      log('LLM service mesh inference disabled — skipping');
-      report({ phase: 'service-mesh', message: 'Skipped (LLM disabled)', percent: 85, etaSeconds: -1 });
-    }
-
-    // 9. Persist the system graph.
-    report({ phase: 'graphing', message: 'Saving system graph...', percent: 90, etaSeconds: -1 });
-    if (graphUpdater && !graphUpdateFailed) {
-      try {
-        graphUpdater.replaceCrossRepoEdges(allCrossEdges);
-        const { nodeCount, edgeCount } = graphUpdater.finalize();
-        log(`Updated project graph in place (${reposToIndex.length} re-indexed, ${removedRepos.length} removed repos: ${nodeCount} nodes, ${edgeCount} edges)`);
-        await uploadSystemGraphIfRemote(storage, basePath, log);
-      } catch (e) { graphUpdateFailure(e); }
-    }
-    if (graphUpdater && graphUpdateFailed) {
-      try { graphUpdater.abort(); } catch { /* already rolled back */ }
-      graphWriter = await createSystemGraphSqliteWriter(basePath);
-      if (graphWriter) {
+    await traceMemory('cross-repo edges', log, async () => {
+      if (repos.length > 1 || hasWorkspaces) {
+        const signalsMap = new Map<string, CrossRepoSignals>();
         for (const r of repos) {
           try {
-            const g = await storage.blobs.getJson<GraphifyOutput>(`${r.name}/graph.json`);
-            if (g) graphWriter.addRepoGraph(r.name, g);
-          } catch (e) { log(`Warning: stored graph load failed for ${r.name}: ${e}`); }
+            const sig = await storage.blobs.getJson<CrossRepoSignals>(`${r.name}/signals.json`);
+            if (sig) signalsMap.set(r.name, sig);
+          } catch { /* a repo without signals just contributes no edges this cycle */ }
         }
-        graphWriter.addCrossRepoEdges(allCrossEdges);
+        const crossEdges = correlateCrossRepoEdges(signalsMap, workspaceMaps);
+        for (const e of crossEdges) allCrossEdges.push(e); // spread overflows the stack past ~100k edges
+        if (graphWriter) graphWriter.addCrossRepoEdges(crossEdges);
+        else if (graphBuilder) graphBuilder.addCrossRepoEdges(crossEdges);
+        crossRepoEdgeCount = crossEdges.length;
+        log(`Detected ${crossEdges.length} cross-repo edges (signals from ${signalsMap.size}/${repos.length} repos)`);
       }
+    });
+
+    // 8. LLM Service Mesh Inference (WS-2) — skipped if LLM_MODE=none
+    await traceMemory('service mesh', log, async () => {
+      if (isLlmAvailable()) {
+        report({ phase: 'service-mesh', message: 'Inferring service mesh from profiles...', percent: 80, etaSeconds: -1 });
+        try {
+          const profiles = await loadAllProfiles(project, config);
+          if (profiles.length > 0) {
+            log(`Inferring service mesh from ${profiles.length} profiles...`);
+            const meshEdges = await inferServiceMesh(profiles, {
+              onProgress: (m) => {
+                log(m);
+                report({ phase: 'service-mesh', message: m, percent: 82, etaSeconds: -1 });
+              },
+              knownEdges: allCrossEdges, // the code-signal edges above
+              blobs: storage.blobs,
+            });
+            if (meshEdges.length > 0) {
+              for (const e of meshEdges) allCrossEdges.push(e);
+              if (graphWriter) graphWriter.addCrossRepoEdges(meshEdges);
+              else if (graphBuilder) graphBuilder.addCrossRepoEdges(meshEdges);
+              crossRepoEdgeCount += meshEdges.length;
+              log(`Service mesh: ${meshEdges.length} edges inferred`);
+            }
+          } else {
+            log('No profiles found — skipping service mesh inference');
+          }
+        } catch (err) {
+          log(`Warning: Service mesh inference failed (non-fatal): ${err}`);
+        }
+      } else {
+        log('LLM service mesh inference disabled — skipping');
+        report({ phase: 'service-mesh', message: 'Skipped (LLM disabled)', percent: 85, etaSeconds: -1 });
+      }
+    });
+
+    // 9. Persist the system graph, with the commit each repo's graph is at
+    // (repo_commits, in the graph's own transaction): re-indexed repos at the
+    // commit this run chunked, skipped ones at the commit they were last indexed at.
+    const graphCommits = new Map<string, string>();
+    for (const r of repos) {
+      const sha = skippedMeta.has(r.name) ? skippedMeta.get(r.name)!.lastIndexedSha : (repoChunkResults.get(r.name)?.sha ?? getRepoSha(r.path));
+      if (sha) graphCommits.set(r.name, sha);
     }
-    if (graphWriter) {
-      // Streamed path: nodes/edges already written per-repo; backfill degrees +
-      // close. Community detection is skipped — `systemCommunity` has no readers.
-      try {
-        const { nodeCount, edgeCount } = graphWriter.finalize();
-        log(`Saved project graph to ${join(basePath, 'system_graph.sqlite')} (streamed: ${nodeCount} nodes, ${edgeCount} edges)`);
-        await uploadSystemGraphIfRemote(storage, basePath, log);
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        console.error(`[knowledge-core] Could not persist system graph (streamed): ${msg}. Cross-repo graph tools will be unavailable; search and embeddings are unaffected.`);
-      }
-    } else if (graphBuilder) {
-      // In-memory fallback (no sqlite driver): detect communities, then write
-      // the whole graph to sqlite if a driver appears, else the legacy JSON blob.
-      graphBuilder.detectCommunities();
-      try {
-        const wroteSqlite = await writeSystemGraphSqlite(basePath, graphBuilder!);
-        if (wroteSqlite) {
-          log(`Saved project graph to ${join(basePath, 'system_graph.sqlite')}`);
+    report({ phase: 'graphing', message: 'Saving system graph...', percent: 90, etaSeconds: -1 });
+    await traceMemory('graph update (persist system graph)', log, async () => {
+      if (graphUpdater && !graphUpdateFailed) {
+        try {
+          graphUpdater.replaceCrossRepoEdges(allCrossEdges);
+          graphUpdater.setRepoCommits(graphCommits);
+          const { nodeCount, edgeCount } = graphUpdater.finalize();
+          log(`Updated project graph in place (${reposToIndex.length} re-indexed, ${removedRepos.length} removed repos: ${nodeCount} nodes, ${edgeCount} edges)`);
           await uploadSystemGraphIfRemote(storage, basePath, log);
-        } else {
-          // No sqlite driver → legacy compact JSON blob (byte-parity via putText).
-          await storage.blobs.putText('system_graph_v2.json', JSON.stringify(graphBuilder!.exportJson()));
-          log(`Saved project graph to ${join(basePath, 'system_graph_v2.json')} (no sqlite driver; JSON fallback)`);
-        }
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        console.error(`[knowledge-core] Could not persist system graph (${graphBuilder!.nodeCount} nodes, ${graphBuilder!.edgeCount} edges): ${msg}. Cross-repo graph tools will be unavailable; search and embeddings are unaffected.`);
+        } catch (e) { graphUpdateFailure(e); }
       }
-    }
+      if (graphUpdater && graphUpdateFailed) {
+        try { graphUpdater.abort(); } catch { /* already rolled back */ }
+        graphWriter = await createSystemGraphSqliteWriter(basePath);
+        if (graphWriter) {
+          for (const r of repos) {
+            try {
+              const g = await storage.blobs.getJson<GraphifyOutput>(`${r.name}/graph.json`);
+              if (g) graphWriter.addRepoGraph(r.name, g);
+            } catch (e) { log(`Warning: stored graph load failed for ${r.name}: ${e}`); }
+          }
+          graphWriter.addCrossRepoEdges(allCrossEdges);
+        }
+      }
+      if (graphWriter) {
+        // Streamed path: nodes/edges already written per-repo; backfill degrees +
+        // close. Community detection is skipped — `systemCommunity` has no readers.
+        try {
+          graphWriter.setRepoCommits(graphCommits);
+          const { nodeCount, edgeCount } = graphWriter.finalize();
+          log(`Saved project graph to ${join(basePath, 'system_graph.sqlite')} (streamed: ${nodeCount} nodes, ${edgeCount} edges)`);
+          await uploadSystemGraphIfRemote(storage, basePath, log);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          console.error(`[knowledge-core] Could not persist system graph (streamed): ${msg}. Cross-repo graph tools will be unavailable; search and embeddings are unaffected.`);
+        }
+      } else if (graphBuilder) {
+        // In-memory fallback (no sqlite driver): detect communities, then write
+        // the whole graph to sqlite if a driver appears, else the legacy JSON blob.
+        graphBuilder.detectCommunities();
+        try {
+          const wroteSqlite = await writeSystemGraphSqlite(basePath, graphBuilder!, graphCommits);
+          if (wroteSqlite) {
+            log(`Saved project graph to ${join(basePath, 'system_graph.sqlite')}`);
+            await uploadSystemGraphIfRemote(storage, basePath, log);
+          } else {
+            // No sqlite driver → legacy compact JSON blob (byte-parity via putText).
+            await storage.blobs.putText('system_graph_v2.json', JSON.stringify(graphBuilder!.exportJson()));
+            log(`Saved project graph to ${join(basePath, 'system_graph_v2.json')} (no sqlite driver; JSON fallback)`);
+          }
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          console.error(`[knowledge-core] Could not persist system graph (${graphBuilder!.nodeCount} nodes, ${graphBuilder!.edgeCount} edges): ${msg}. Cross-repo graph tools will be unavailable; search and embeddings are unaffected.`);
+        }
+      }
+    });
 
     // 11. (The chunk files were written right after chunking, above — chunks
     // stream from shards to blobs and never sit in memory through the graph build.)
@@ -575,6 +633,9 @@ export class KnowledgeIndexer {
           files: result?.fileIndex,
           workingTree: result?.workingTree,
           chunkIdVersion: CHUNK_ID_VERSION,
+          // Only a run that walked the repo under the current set may record
+          // it — otherwise newly indexable files would be skipped for good.
+          sourceSetVersion: result ? SOURCE_SET_VERSION : prev?.sourceSetVersion,
           // Serializable form (WorkspaceMap holds Maps) — rehydrated when this
           // repo is later skipped, for cross-repo workspace-dep correlation.
           workspacePackages: workspaceMaps.get(repo.name)?.packages,
@@ -594,7 +655,7 @@ export class KnowledgeIndexer {
     // Rolled-up stats: index_status / GET /status read ONE small blob instead
     // of walking every repo's index_meta (800 reads per call at org scale).
     try {
-      await storage.blobs.putJson('index_stats.json', {
+      await putJsonAtomically(storage.blobs, 'index_stats.json', {
         repos: repoStats.map((r) => ({
           ...r,
           chunkCount: repoTotals.get(r.name)?.chunks ?? r.chunkCount,
@@ -609,7 +670,8 @@ export class KnowledgeIndexer {
     } catch { /* rollup is an optimization — getStats falls back to the walk */ }
 
     // Signal read replicas: chunks + graph + metas for this cycle are visible.
-    await bumpIndexGeneration(storage.blobs);
+    // With the side index on, readers move only when the run publishes.
+    if (!sideIndexOn()) await bumpIndexGeneration(storage.blobs, 'buildKB', log, run);
 
     const durationMs = Date.now() - startTime;
     report({ phase: 'done', message: `KB built: ${mergedChunkCount} chunks, ${crossRepoEdgeCount} edges in ${formatEta(Math.ceil(durationMs / 1000))}`, percent: 100, etaSeconds: 0, skippedRepos });
@@ -638,8 +700,45 @@ export class KnowledgeIndexer {
     },
   ): Promise<IndexStats> {
     const log = opts?.onProgress ?? (() => {});
+    const storage = resolveStorage(project, config);
+    if (sideIndexOn()) {
+      const run: RunTrace = this.run ?? { label: project, start: Date.now(), changedRepos: 0, bumps: 0 };
+      const outcome: SideRunOutcome = { rowsWritten: 0, rowsDeleted: 0, optimized: null, kind: 'side run' };
+      try {
+        const stats = await runSideIndex({
+          project,
+          config,
+          storage,
+          log,
+          report: opts?.onDetailedProgress ?? (() => {}),
+          bumpGeneration: () => bumpIndexGeneration(storage.blobs, 'side index publish', log, run),
+          calibration: () => sideIndexCalibration(storage, config, log),
+          embedAll: () => this.embedAllChunks(project, config, opts),
+          outcome,
+        });
+        logRunSummary(log, run, outcome.rowsWritten, outcome.rowsDeleted, storage.vectors, outcome);
+        return stats;
+      } finally {
+        this.run = null;
+      }
+    }
+    await retireSideIndexIfPresent({ project, config, storage, log });
+    return this.embedAllChunks(project, config, opts);
+  }
+
+  private async embedAllChunks(
+    project: string,
+    config: KnowledgeConfig,
+    opts?: {
+      onProgress?: (msg: string) => void;
+      onDetailedProgress?: (progress: IndexProgress) => void;
+    },
+  ): Promise<IndexStats> {
+    const log = opts?.onProgress ?? (() => {});
     const report = opts?.onDetailedProgress ?? (() => {});
     const startTime = Date.now();
+    const run: RunTrace = this.run ?? { label: project, start: startTime, changedRepos: 0, bumps: 0 };
+    this.run = null;
     const storage = resolveStorage(project, config);
     const basePath = storage.basePath;
 
@@ -807,26 +906,28 @@ export class KnowledgeIndexer {
     };
 
     if (newChunkCount === 0 && deletedFiles.length === 0) {
-      await sweep();
+      await traceMemory('delete stale rows', log, sweep);
       // All vectors already present, so DON'T re-embed. But build the full-text
       // (BM25) index if it is missing: a prior run that wrote vectors then
       // aborted before the post-loop FTS build leaves none, and this "nothing
       // new" path is the only one a re-run reaches. An existing index is kept;
       // maintainVectorIndex's optimize() folds in rows it doesn't cover yet.
       log('All chunks already embedded — ensuring full-text index is built (no re-embed).');
-      await vectorStore.ensureFtsIndex();
+      await traceMemory('full-text index', log, () => vectorStore.ensureFtsIndex());
       // Heal missing scalar + vector indexes too (a prior run could have aborted
       // before building them) so filtered search / graph expansion / vector search
       // stay index-backed rather than full-scanning, and run the vector-index step
       // (build / due retrain / optimize — a prior run may also have died before
       // folding its appends in).
-      await vectorStore.ensureScalarIndexes();
-      const vectorIndex = await maintainVectorIndex(vectorStore, storage.blobs, { rowsWritten: 0, rowsDeleted, probes, ...calibration });
+      await traceMemory('scalar indexes', log, () => vectorStore.ensureScalarIndexes());
+      const vectorIndex = await maintainWithTrace(vectorStore, storage.blobs, { rowsWritten: 0, rowsDeleted, probes, ...calibration }, log);
       await storage.blobs.putJson(EMBED_PENDING_KEY, { all: false, repos: [], removed: [] } satisfies EmbedPending);
       // optimize() prunes dataset versions past the retention window; readers
       // only reopen on a generation bump, so signal them or a reader pinned to
       // a pruned version would lose its files.
-      await bumpIndexGeneration(storage.blobs);
+      if (process.env.CODE_SEARCH_SWAP_WARMUP === '1') await writeWarmupSet(storage, vectorStore as VectorStore, { seed: 6 });
+      await bumpIndexGeneration(storage.blobs, 'embed, nothing new', log, run);
+      logRunSummary(log, run, 0, rowsDeleted, vectorStore);
       report({ phase: 'done', message: 'All chunks already embedded', percent: 100, etaSeconds: 0 });
       return {
         project,
@@ -1001,24 +1102,26 @@ export class KnowledgeIndexer {
       void task.finally(() => inFlight.delete(task));
     };
 
-    let batch: CodeChunk[] = [];
-    for await (const c of iterateRepoChunks(storage.blobs, scope)) {
-      if (aborted) break;
-      if (existingIds.has(c.id)) continue;
-      batch.push(c);
-      if (batch.length >= batchSize) {
-        dispatch(batch);
-        batch = [];
-        // Back-pressure: never let more than `concurrency` batches be resident.
-        while (inFlight.size >= concurrency && !aborted) await Promise.race(inFlight);
+    await traceMemory('embed', log, async () => {
+      let batch: CodeChunk[] = [];
+      for await (const c of iterateRepoChunks(storage.blobs, scope)) {
+        if (aborted) break;
+        if (existingIds.has(c.id)) continue;
+        batch.push(c);
+        if (batch.length >= batchSize) {
+          dispatch(batch);
+          batch = [];
+          // Back-pressure: never let more than `concurrency` batches be resident.
+          while (inFlight.size >= concurrency && !aborted) await Promise.race(inFlight);
+        }
       }
-    }
-    if (batch.length > 0 && !aborted) dispatch(batch);
-    await Promise.all(inFlight);
-    if (!aborted) {
-      try { await flush(); } catch (err) { aborted = err; }
-    }
-    if (aborted) throw aborted; // no zombies left running; fail the run cleanly
+      if (batch.length > 0 && !aborted) dispatch(batch);
+      await Promise.all(inFlight);
+      if (!aborted) {
+        try { await flush(); } catch (err) { aborted = err; }
+      }
+      if (aborted) throw aborted; // no zombies left running; fail the run cleanly
+    });
     await traceMemory('delete stale rows', log, sweep);
 
     // Build the full-text + scalar indexes if missing, after all batches are
@@ -1036,7 +1139,7 @@ export class KnowledgeIndexer {
     // last training reach the retrain ratio, and optimizes (folds this run's
     // appends into every index, compacts, prunes).
     await traceMemory('scalar indexes', log, () => vectorStore.ensureScalarIndexes());
-    const vectorIndex = await maintainVectorIndex(vectorStore, storage.blobs, { rowsWritten: stored, rowsDeleted, probes, ...calibration });
+    const vectorIndex = await maintainWithTrace(vectorStore, storage.blobs, { rowsWritten: stored, rowsDeleted, probes, ...calibration }, log);
     log(`Stored ${newChunkCount - blocked} new chunks in LanceDB (${reused} reused by content, ${deletedFiles.length} files re-planned${blocked ? `, ${blocked} blocked by the embedding provider and skipped` : ''})`);
     // The stale-file list is applied — clear it, or a later no-change cycle
     // (buildKB returns early without rewriting it) would wipe those files again
@@ -1065,7 +1168,7 @@ export class KnowledgeIndexer {
     try {
       const rollup = await storage.blobs.getJson<Record<string, unknown>>('index_stats.json');
       if (rollup) {
-        await storage.blobs.putJson('index_stats.json', {
+        await putJsonAtomically(storage.blobs, 'index_stats.json', {
           ...rollup,
           embeddingProvider: embedder.name,
           lastIndexed: new Date().toISOString(),
@@ -1074,7 +1177,9 @@ export class KnowledgeIndexer {
     } catch { /* optimization only */ }
 
     // Signal read replicas: the vector + FTS state for this cycle is visible.
-    await bumpIndexGeneration(storage.blobs);
+    if (process.env.CODE_SEARCH_SWAP_WARMUP === '1') await writeWarmupSet(storage, vectorStore as VectorStore, { seed: 6 });
+    await bumpIndexGeneration(storage.blobs, 'embed', log, run);
+    logRunSummary(log, run, stored, rowsDeleted, vectorStore);
     report({ phase: 'done', message: `Embedded ${newChunkCount} new chunks (${deletedFiles.length} removed) in ${formatEta(Math.ceil(durationMs / 1000))}`, percent: 100, etaSeconds: 0 });
 
     return {
@@ -1218,17 +1323,22 @@ export function discoverRepos(directoryPath: string): Array<{ name: string; path
   // Scan subdirectories for git repos
   try {
     for (const entry of readdirSync(directoryPath)) {
-      if (entry.startsWith('.') || SKIP_DIRS.has(entry)) continue;
+      if (SKIP_DIRS.has(entry)) continue;
       const fullPath = join(directoryPath, entry);
       try {
         if (!statSync(fullPath).isDirectory()) continue;
       } catch { continue; }
       if (!existsSync(join(fullPath, '.git'))) continue;
 
+      // A symlinked entry (a versioned clone behind a stable name) is read
+      // through its real directory, so a re-pointed link mid-run cannot mix versions.
+      let repoPath = fullPath;
+      try { if (lstatSync(fullPath).isSymbolicLink()) repoPath = realpathSync(fullPath); } catch { continue; }
+
       repos.push({
         name: entry,
-        path: fullPath,
-        language: detectLanguage(fullPath),
+        path: repoPath,
+        language: detectLanguage(repoPath),
       });
     }
   } catch { /* ignore */ }
@@ -1272,7 +1382,7 @@ export async function buildKBFromPath(
 ): Promise<BuildKBResult> {
   const log = opts?.onProgress ?? (() => {});
   log(`Scanning ${directoryPath} for repos...`);
-  const repos = discoverRepos(directoryPath);
+  const repos = await traceMemory('discover', log, async () => discoverRepos(directoryPath));
   if (repos.length === 0) throw new Error(`No git repos found in ${directoryPath}`);
   log(`Discovered ${repos.length} repos`);
   const indexer = new KnowledgeIndexer();
@@ -1343,7 +1453,7 @@ export async function indexFromPath(
 ): Promise<IndexStats> {
   const log = opts?.onProgress ?? (() => {});
   log(`Scanning ${directoryPath} for repos...`);
-  const repos = discoverRepos(directoryPath);
+  const repos = await traceMemory('discover', log, async () => discoverRepos(directoryPath));
   if (repos.length === 0) throw new Error(`No git repos found in ${directoryPath}`);
   log(`Discovered ${repos.length} repos`);
   const indexer = new KnowledgeIndexer();
@@ -1475,15 +1585,87 @@ function calibrationProbeTexts(chunks: CodeChunk[]): string[] {
   });
 }
 
+/** nprobes probe queries for a side-index fold-in: the real queries when
+ *  there are any, else query-like texts from a seeded sample of named chunks
+ *  across repos (as embedChunks tops its probes up). */
+async function sideIndexCalibration(
+  storage: StorageBundle,
+  config: KnowledgeConfig,
+  log: (msg: string) => void,
+): Promise<{ probes: () => Promise<number[][]>; calibrationKey: string }> {
+  const realQueries = await readCalibrationQueries(storage.blobs, log);
+  const embedProbes = async (texts: string[]): Promise<number[][]> =>
+    (await embedSkippingBlocked(createEmbeddingProvider(config.embedding), texts, () => {}))
+      .filter((v): v is number[] => v !== null);
+  return {
+    calibrationKey: calibrationKey({ realQueriesHash: realQueries ? contentHash(JSON.stringify(realQueries)).slice(0, 12) : undefined }),
+    probes: async () => {
+      if (realQueries) return embedProbes(realQueries);
+      const probeChunks: CodeChunk[] = [];
+      let named = 0;
+      let seed = 0x2545f491;
+      const rand = (): number => (seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) / 2 ** 32;
+      const names = await indexedRepoNames(storage.blobs);
+      for (let i = names.length - 1; i > 0; i--) {
+        const j = Math.floor(rand() * (i + 1));
+        [names[i], names[j]] = [names[j], names[i]];
+      }
+      for (const name of names) {
+        for await (const c of iterateRepoChunks(storage.blobs, [name])) {
+          if (!c.entityName || c.entityName.length < 4) continue;
+          named++;
+          if (probeChunks.length < CALIBRATION_PROBES) probeChunks.push(c);
+          else {
+            const j = Math.floor(rand() * named);
+            if (j < CALIBRATION_PROBES) probeChunks[j] = c;
+          }
+        }
+        if (named >= CALIBRATION_PROBES * 20) break;
+      }
+      return probeChunks.length > 0 ? embedProbes(calibrationProbeTexts(probeChunks)) : [];
+    },
+  };
+}
+
 /** Bump the change-signal read replicas poll on their freshness TTL. Written
  *  after every completed write phase (buildKB, embedChunks) — non-fatal, the
  *  in-process invalidate still covers the writer's own cache. */
-async function bumpIndexGeneration(blobs: BlobStorePort): Promise<void> {
+async function bumpIndexGeneration(blobs: BlobStorePort, where: string, log: (msg: string) => void, run: RunTrace): Promise<void> {
   try {
     await blobs.putJson('index_generation', { generation: Date.now(), updatedAt: new Date().toISOString() });
+    run.bumps++;
+    log(`index generation bumped (${where})`);
   } catch (err) {
     console.error(`[knowledge-core] index_generation bump failed (read replicas will not refresh until redeploy): ${err instanceof Error ? err.message : String(err)}`);
   }
+}
+
+/** maintainVectorIndex with its stage lines (vector index build/retrain, optimize,
+ *  calibration) and the optimize rewrite line going to the run's log. */
+async function maintainWithTrace(
+  vectorStore: StorageBundle['vectors'],
+  blobs: BlobStorePort,
+  opts: Omit<Parameters<typeof maintainVectorIndex>[2], 'log'>,
+  log: (msg: string) => void,
+): ReturnType<typeof maintainVectorIndex> {
+  const store = vectorStore as { lastOptimize?: OptimizeStats | null; logger?: (msg: string) => void };
+  store.lastOptimize = null;
+  store.logger = log;
+  try {
+    return await maintainVectorIndex(vectorStore, blobs, { ...opts, log });
+  } finally {
+    store.logger = undefined;
+  }
+}
+
+/** `side` (a side-index run): its own optimize stats, and a trailing field naming the kind of run. */
+function logRunSummary(log: (msg: string) => void, run: RunTrace, rowsWritten: number, rowsDeleted: number, vectorStore: StorageBundle['vectors'], side?: Pick<SideRunOutcome, 'optimized' | 'kind'>): void {
+  const optimized = side ? side.optimized : (vectorStore as { lastOptimize?: OptimizeStats | null }).lastOptimize ?? null;
+  log(
+    `index run ${run.label}: ${((Date.now() - run.start) / 1000).toFixed(1)}s; changed repos ${run.changedRepos}; ` +
+    `rows written ${rowsWritten}, deleted ${rowsDeleted}; optimize ${optimized ? 'yes' : 'no'}; ` +
+    `rewrote ${((optimized?.rewroteBytes ?? 0) / 1024 ** 3).toFixed(3)} GB; generation bumps ${run.bumps}${side ? `; ${side.kind}` : ''}`,
+  );
 }
 
 /** Non-fs backends only: the sqlite system graph is produced on local scratch
@@ -1553,14 +1735,17 @@ export async function getRetriever(
     // actually advanced (the sole writer reindexed). Steady state = one small
     // read every TTL. The rebuild runs in the background: this search, and
     // every one until the new retriever is ready, uses the current one.
-    const changed = await indexFingerprint(basePath, freshnessBlobs) !== entry.fingerprint;
+    const changed = await readerFingerprint(project, basePath, freshnessBlobs) !== entry.fingerprint;
     entry.checkedAt = now;
     if (changed) void replaceRetriever(key, project, config);
     return entry.retriever;
   }
-  const fingerprint = await indexFingerprint(basePath, freshnessBlobs);
+  const fingerprint = await readerFingerprint(project, basePath, freshnessBlobs);
   const building = buildRetriever(project, config);
-  retrieverCache.set(key, { retriever: building, fingerprint, checkedAt: Date.now() });
+  const created = { retriever: building, fingerprint, checkedAt: Date.now() };
+  retrieverCache.set(key, created);
+  // A retriever bound to a snapshot is as fresh as that snapshot.
+  building.then((r) => { if (r.snapshot) created.fingerprint = snapshotFingerprint(r.snapshot.generation); }, () => {});
   // Evict a failed build so a transient error doesn't poison the cache forever.
   building.catch(() => { const e = retrieverCache.get(key); if (e && e.retriever === building) retrieverCache.delete(key); });
   return building;
@@ -1595,7 +1780,7 @@ function replaceRetriever(key: string, project: string, config: KnowledgeConfig)
   entry.replacing ??= (async () => {
     // Read before building, so a cycle that lands during the build is caught
     // by the next check.
-    const fingerprint = await indexFingerprint(getKnowledgeBasePath(project), resolveStorage(project, config).blobs);
+    const fingerprint = await readerFingerprint(project, getKnowledgeBasePath(project), resolveStorage(project, config).blobs);
     const building = buildRetriever(project, config);
     const built = await building.catch(() => null);
     if (!built) {
@@ -1606,7 +1791,11 @@ function replaceRetriever(key: string, project: string, config: KnowledgeConfig)
       built.close();
       return;
     }
-    retrieverCache.set(key, { retriever: building, fingerprint, checkedAt: Date.now() });
+    retrieverCache.set(key, {
+      retriever: building,
+      fingerprint: built.snapshot ? snapshotFingerprint(built.snapshot.generation) : fingerprint,
+      checkedAt: Date.now(),
+    });
     await invalidateGraphStores(project);
     setTimeout(() => { entry.retriever.then((r) => r.close()).catch(() => { /* ignore */ }); }, RETIRED_RETRIEVER_CLOSE_MS).unref();
   })();
@@ -1639,12 +1828,14 @@ async function buildRetriever(
   const storage = resolveStorage(project, config);
   const basePath = storage.basePath;
 
-  // Load vector store
-  const vectorStore = storage.vectors;
+  // Load vector store. Side index on: bound to one snapshot (the host's
+  // current generation, or the manifest's tables pinned), until a manifest exists.
+  const bound = sideIndexOn() ? await bindReader(project, config, storage.blobs) : null;
+  const vectorStore = bound?.store ?? storage.vectors;
   await vectorStore.init();
-  // The probe count the writer calibrated for this index (vector_index.json),
-  // if the current method measured it.
-  vectorStore.setCalibratedNprobes(calibratedNprobes(await readVectorIndexHealth(storage.blobs)));
+  // The probe count the writer calibrated for this index (vector_index.json,
+  // or the snapshot's copy of it), if the current method measured it.
+  vectorStore.setCalibratedNprobes(calibratedNprobes(bound?.snapshot.vectorIndex ?? await readVectorIndexHealth(storage.blobs)));
 
   // Open the system-graph store for graph-augmented retrieval. It prefers
   // system_graph.sqlite (org scale, bounded slice queries) and falls back to
@@ -1713,9 +1904,37 @@ async function buildRetriever(
     }
   }
 
-  return new HybridRetriever(vectorStore, embedder, graphStore, {
+  const retriever = new HybridRetriever(vectorStore, embedder, graphStore, {
     maxChunks: config.retrieval.maxChunks,
     maxTokens: config.retrieval.maxTokens,
     hybridWeights: config.retrieval.hybridWeights,
   }, reranker, queryRouter);
+  if (bound) {
+    const generation = bound.snapshot.generation;
+    retriever.snapshot = {
+      generation,
+      commits: bound.snapshot.commits,
+      // One rebuild however many searches lost the snapshot at once: a cached
+      // retriever on another generation is used as it is.
+      rebind: async () => {
+        const key = retrieverCacheKey(project, config);
+        const current = await getRetriever(project, config);
+        if (current.snapshot?.generation !== generation) return current;
+        await replaceRetriever(key, project, config);
+        return getRetriever(project, config);
+      },
+    };
+  }
+  return retriever;
+}
+
+/** The freshness fingerprint of the index readers of `project` would bind to
+ *  now: side index on with a snapshot, its generation (the host's current
+ *  one in host mode); otherwise indexFingerprint. */
+async function readerFingerprint(project: string, basePath: string, blobs: BlobStorePort): Promise<string> {
+  if (sideIndexOn()) {
+    const snap = await currentSnapshot(project, blobs).catch(() => null);
+    if (snap) return snapshotFingerprint(snap.generation);
+  }
+  return indexFingerprint(basePath, blobs);
 }

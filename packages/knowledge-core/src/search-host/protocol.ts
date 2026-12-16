@@ -5,25 +5,44 @@
  *   u32 frameLen | u32 headerLen | header JSON | body        (big-endian)
  *
  * `frameLen` counts the bytes after itself (4 + headerLen + body). A request's
- * header is `{id, op, project?, spec?}` and its body the query vector as raw
- * Float32 bytes (`encodeQuerySpec`); a reply's header is `{id, ok, error?,
- * retryable?, result?}` and its body Arrow IPC stream bytes for `run`.
+ * header is `{id, op, project?, spec?, snapshot?}` and its body the query
+ * vector as raw Float32 bytes (`encodeQuerySpec`); a reply's header is `{id,
+ * ok, error?, retryable?, result?}` and its body Arrow IPC stream bytes for `run`.
+ *
+ * Side index on: `snapshot` names the generation a
+ * request must read; a host that no longer holds it answers `{ok: false,
+ * retryable: true, error: 'snapshot-gone'}`. Op `snapshot` returns the
+ * host's current {@link SnapshotInfo} (null while it serves no manifest).
  */
 
 import type { WireQuerySpec } from '../table-executor.js';
+import type { VectorIndexHealth } from '../types.js';
 
 /** Largest frame either side sends or accepts. */
 export const MAX_FRAME_BYTES = 64 * 1024 * 1024;
 /** How long a client waits for a reply. */
 export const REQUEST_TIMEOUT_MS = 30_000;
 
-export type SearchHostOp = 'run' | 'listIndices' | 'countRows' | 'stats';
+export type SearchHostOp = 'run' | 'listIndices' | 'countRows' | 'stats' | 'snapshot';
 
 export interface RequestHeader {
   id: number;
   op: SearchHostOp;
   project?: string;
   spec?: WireQuerySpec;
+  /** Side index: the generation this request reads (run, listIndices, countRows). */
+  snapshot?: number;
+}
+
+/** The error of a request naming a generation the host no longer holds. */
+export const SNAPSHOT_GONE = 'snapshot-gone';
+
+/** What a reader bound to one side-index generation needs from its manifest. */
+export interface SnapshotInfo {
+  generation: number;
+  /** repo → the commit its rows were built from. */
+  commits: Record<string, string>;
+  vectorIndex: VectorIndexHealth | null;
 }
 
 export interface ReplyHeader {

@@ -96,9 +96,9 @@ export async function calibrateNprobes(
 ): Promise<NprobesCalibration> {
   const max = Math.max(1, opts.maxNprobes);
   const floor = Math.max(1, Math.min(opts.minNprobes ?? 1, max));
-  // One exact scan at a time: each reads the whole vector column, and on
-  // dtsl-org 4 at once (with LanceDB's I/O threads each) drove load to 31 and
-  // live searches past 60 s. The server shares the machine.
+  // One exact scan at a time: each reads the whole vector column, and on a
+  // large index 4 at once (with LanceDB's I/O threads each) overloaded the
+  // machine and pushed live searches past 60 s. The server shares the machine.
   const exact: string[][] = [];
   for (const q of queries) exact.push(await store.vectorSearchExactIds(q, opts.k));
   const measured = new Map<number, { recall: number; ms: number }>();

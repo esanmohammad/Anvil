@@ -316,6 +316,9 @@ describe('executor parity — LocalExecutor vs loopback over Arrow IPC and a sea
     assert.ok((await same((s) => s.getChunksByEntity(lookups))).length >= 50);
     const file = await same((s) => s.getChunksByFile(indexed[5].repoName, indexed[5].filePath));
     assert.ok(file.length > 0);
+    assert.ok((await same((s) => s.getChunksByEntity(lookups, `repoName = '${indexed[0].repoName}'`))).length > 0);
+    const ranges = await same((s) => s.fileChunkRanges([indexed[5], unindexed[0]].map((c) => ({ repoName: c.repoName, filePath: c.filePath }))));
+    assert.ok(ranges.length >= 2);
   });
 
   it('getStats / hasData', async (t) => {

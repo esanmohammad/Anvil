@@ -1,6 +1,6 @@
 /**
- * Content the embedding provider refuses as blocked (the Brevo LiteLLM gateway's
- * guardrails answer HTTP 500 "Content blocked: …", source code trips them with
+ * Content the embedding provider refuses as blocked (an LLM gateway's
+ * content guardrails answer HTTP 500 "Content blocked: …", source code trips them with
  * SQL-injection tests and jailbreak test strings) costs only that content: the
  * chunk is skipped and logged, the rest of the run indexes as usual, and the
  * refusal isn't retried. Any other embedding error, or more blocked chunks than

@@ -45,6 +45,16 @@ export interface VectorIndexState {
   index: { name: string; indexType: string; numIndexedRows: number; numUnindexedRows: number } | null;
 }
 
+export interface FileChunkRange {
+  repoName: string;
+  filePath: string;
+  startLine: number;
+  endLine: number;
+  entityName: string;
+  parentEntity: string;
+  entityType: string;
+}
+
 export interface VectorStorePort {
   init(opts?: { healCorrupt?: boolean }): Promise<void>;
   ensureFtsIndex(): Promise<void>;
@@ -59,7 +69,7 @@ export interface VectorStorePort {
   /** Build scalar (bitmap/btree) indexes on filterable columns — write path only. */
   ensureScalarIndexes(): Promise<void>;
   /** Fold newly-appended rows into existing indexes (post-incremental-embed). */
-  optimizeIndexes(): Promise<void>;
+  optimizeIndexes(opts?: { cleanupOlderThan?: Date }): Promise<void>;
   /** Whether any index has rows appended since it was last folded in. */
   hasUnindexedRows(): Promise<boolean>;
   /** Exact-symbol lookup by entityName (indexed equality) — the literal tier. */
@@ -77,7 +87,10 @@ export interface VectorStorePort {
   getByIds(ids: string[]): Promise<CodeChunk[]>;
   getChunksByEntity(
     lookups: Array<{ repoName: string; filePath: string; entityName?: string }>,
+    filter?: string,
   ): Promise<ScoredChunk[]>;
+  /** Every chunk's range and symbol of the given files (exact repo + path pairs). */
+  fileChunkRanges(files: Array<{ repoName: string; filePath: string }>): Promise<FileChunkRange[]>;
   getChunksByFile(
     repoName: string,
     filePath: string,

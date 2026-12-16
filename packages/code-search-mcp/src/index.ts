@@ -28,6 +28,12 @@ import { configureLogger, getComponentLogger } from './observability/logger.js';
 
 const log = getComponentLogger('code-search-mcp');
 
+// `clone-update`: the sync's update of versioned clones (CODE_SEARCH_FRESH_CLONES=1).
+if (process.argv[2] === 'clone-update') {
+  const { cloneUpdateMain } = await import('./fresh/clone-versions.js');
+  process.exit(await cloneUpdateMain(process.argv.slice(3)));
+}
+
 const HELP = `
 Code Search MCP — multi-repo code intelligence via MCP
 
@@ -81,6 +87,10 @@ SERVER MODE (deploy as HTTP service — Streamable HTTP on /mcp):
     CODE_SEARCH_EMBEDDING_PROVIDER  auto | codestral | openai | voyage | ollama | custom
     CODE_SEARCH_EMBEDDING_API_KEY   Unified embedding API key
     CODE_SEARCH_DATA_DIR            Data directory override
+
+CLONE UPDATE (the image's sync, with CODE_SEARCH_FRESH_CLONES=1):
+  code-search-mcp clone-update --root <dir> [--concurrency 8] < folders
+                            One line per folder: <folder><TAB>advanced|same|skipped-locked|failed <reason>
 
 CONFIG (every mode):
   --<dotted.path> <value>   Any CodeSearchConfig leaf, e.g. --retrieval.max-chunks 12

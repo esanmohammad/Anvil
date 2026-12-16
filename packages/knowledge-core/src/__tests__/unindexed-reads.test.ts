@@ -6,7 +6,7 @@
  * appended rows must optimize before readers reopen, or exact-phrase search
  * misses them (maintainVectorIndex does).
  *
- * A table with an IVF_FLAT, three FTS and six scalar indexes, then appends,
+ * A table with an IVF_FLAT, three FTS and seven scalar indexes, then appends,
  * rewrites and deletes with no optimize. Real LanceDB; skips when the native
  * binding can't load.
  */
@@ -129,7 +129,7 @@ describe('reads between a write and the next optimize', () => {
       await v.addChunks(fresh, { skipIndex: true });
       await v.ensureFtsIndex();
       const unindexed = await unindexedByIndex(dir);
-      assert.equal(Object.keys(unindexed).length, 10, `vector + 3 FTS + 6 scalar indexes: ${JSON.stringify(unindexed)}`);
+      assert.equal(Object.keys(unindexed).length, 11, `vector + 3 FTS + 7 scalar indexes: ${JSON.stringify(unindexed)}`);
       for (const [name, n] of Object.entries(unindexed)) assert.equal(n, fresh.length, `${name} covers none of the appended rows`);
 
       const got = await reads(v, fresh[0], n0Probe);

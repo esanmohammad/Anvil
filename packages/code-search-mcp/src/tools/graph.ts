@@ -29,6 +29,8 @@ import {
 } from '@esankhan3/anvil-knowledge-core';
 import { resolvedKnowledgeConfig } from '../core/env-config.js';
 import type { GraphEdge, GraphStore, GraphDirection } from '@esankhan3/anvil-knowledge-core';
+import { graphCommits, linksFor, nodeLinks, type FileRef, type LinkLines } from './graph-links.js';
+import { sourcesRoot } from './files.js';
 import { missingProfileText } from './profile.js';
 import { toolError, toolText, validateArgs, type InputSchema, type ToolResult } from './validate.js';
 
@@ -504,6 +506,14 @@ export async function handleGraphTool(
       for (const l of links) byType.set(l.type ?? 'edge', (byType.get(l.type ?? 'edge') ?? 0) + 1);
       const listed = links.filter((l) => l.type !== 'contains');
       const more = (n: number) => (n > limit ? [`... and ${n - limit} more`] : []);
+      // graph.json ids carry no repo; a node's file is its `file`.
+      const byId = new Map(nodes.map((n) => [n.id, n]));
+      const refs = new Map<string, FileRef>();
+      for (const id of [...nodes.slice(0, limit).map((n) => n.id), ...listed.slice(0, limit).flatMap((l) => [l.source, l.target])]) {
+        const n = byId.get(id);
+        if (n?.file && n.type !== 'package' && n.type !== 'external') refs.set(id, { repo, file: n.file });
+      }
+      const lk = await linksFor(ctx, refs);
       return text([
         `# ${repo} AST Graph`,
         '',
@@ -511,11 +521,11 @@ export async function handleGraphTool(
         `- **Edges:** ${links.length}${byType.size ? ` (${[...byType].map(([t, n]) => `${t} ${n}`).join(', ')})` : ''}`,
         '',
         '## Entities',
-        ...nodes.slice(0, limit).map((n) => `- \`${n.id}\` (${n.type})`),
+        ...nodes.slice(0, limit).map((n) => `- \`${n.id}\` (${n.type})${lk(n.id)}`),
         ...more(nodes.length),
         '',
         `## Edges (${listed.length}, \`contains\` omitted)`,
-        ...listed.slice(0, limit).map((l) => `- \`${l.source}\` → \`${l.target}\` (${l.type ?? 'edge'})`),
+        ...listed.slice(0, limit).map((l) => `- \`${l.source}\` → \`${l.target}\` (${l.type ?? 'edge'})${lk(l.source, l.target)}`),
         ...more(listed.length),
       ].join('\n'));
     }
@@ -530,6 +540,7 @@ export async function handleGraphTool(
       const within = edges.filter((e) => repoOf(e.source) === repoOf(e.target));
       const ev = (e: GraphEdge) => (e.evidence ? ` — ${e.evidence}` : '');
       const labels = store.labelsOf(within.flatMap((e) => [e.source, e.target]));
+      const lk = await nodeLinks(ctx, store, [...between, ...within].flatMap((e) => [e.source, e.target]));
       const body = [
         `# Cross-Repo Edges${repo ? ` for ${repo}` : ''}`,
         '',
@@ -539,12 +550,12 @@ export async function handleGraphTool(
         body.push('', `## Between repos (${between.length} listed)`);
         for (const e of between) {
           const arrow = SYMMETRIC_EDGE_TYPES.has(e.type ?? '') ? '↔' : '→';
-          body.push(`- ${repoOf(e.source)} ${arrow} ${repoOf(e.target)} (${e.type ?? 'edge'})${ev(e)}  \`${fileOf(e.source)}\` ${arrow} \`${fileOf(e.target)}\``);
+          body.push(`- ${repoOf(e.source)} ${arrow} ${repoOf(e.target)} (${e.type ?? 'edge'})${ev(e)}  \`${fileOf(e.source)}\` ${arrow} \`${fileOf(e.target)}\`${lk(e.source, e.target)}`);
         }
       }
       if (within.length) {
         body.push('', `## Within a repo — workspace packages (${within.length} listed)`);
-        for (const e of within) body.push(`- ${repoOf(e.source)}: ${labels.get(e.source)} → ${labels.get(e.target)} (${e.type ?? 'edge'})${ev(e)}`);
+        for (const e of within) body.push(`- ${repoOf(e.source)}: ${labels.get(e.source)} → ${labels.get(e.target)} (${e.type ?? 'edge'})${ev(e)}${lk(e.source, e.target)}`);
       }
       if (total > edges.length) body.push('', `... and ${total - edges.length} more`);
       return text(body.join('\n'));
@@ -580,8 +591,11 @@ export async function handleGraphTool(
         if (!byType.has(f.type)) byType.set(f.type, []);
         byType.get(f.type)!.push(f.key);
       }
-      const sections = [...byType].map(([t, ks]) => `## ${t} (${ks.length})\n${ks.map((k) => `- \`${k}\``).join('\n')}`).join('\n\n');
-      return text(`${title}\n\n${found.length} found (${relLabel}):\n\n${sections}${note}`);
+      // The queried entity is the other end of every edge: its link goes under the title.
+      const asked = keys.slice(0, 30);
+      const lk = await nodeLinks(ctx, store, [...asked, ...found.map((f) => f.key)]);
+      const sections = [...byType].map(([t, ks]) => `## ${t} (${ks.length})\n${ks.map((k) => `- \`${k}\`${lk(k)}`).join('\n')}`).join('\n\n');
+      return text(`${title}${lk(...asked)}\n\n${found.length} found (${relLabel}):\n\n${sections}${note}`);
     }
 
     if (name === 'impact_analysis') {
@@ -606,19 +620,23 @@ export async function handleGraphTool(
       const { hops, repos } = dependentHops(store, [...scope, ...endpoints], depth, fileLevel, budget);
       const total = hops.reduce((n, h) => n + h.total, 0);
       const truncated = hops.some((h) => h.truncated);
+      const lk = await nodeLinks(ctx, store, [
+        ...scope.slice(0, 20), ...endpoints.slice(0, 20),
+        ...hops.flatMap((h) => h.edges.slice(0, 30).flatMap((e) => [e.source, e.target])),
+      ]);
       const body = [
         `# Impact Analysis: ${repo}/${file}${entity ? `::${entity}` : ''} (depth ${depth})`,
         '',
         `## Entities in scope: ${scope.length}`,
-        ...scope.slice(0, 20).map((k) => `- \`${k}\``),
+        ...scope.slice(0, 20).map((k) => `- \`${k}\`${lk(k)}`),
       ];
       if (endpoints.length) {
-        body.push('', `## File-level endpoints: ${endpoints.length} (cross-repo endpoints in ${file}, not tied to ${entity})`, ...endpoints.slice(0, 20).map((k) => `- \`${k}\``));
+        body.push('', `## File-level endpoints: ${endpoints.length} (cross-repo endpoints in ${file}, not tied to ${entity})`, ...endpoints.slice(0, 20).map((k) => `- \`${k}\`${lk(k)}`));
       }
       body.push('', `## Dependents: ${total}${atLeast(truncated)} edges from ${repos.size} repos`);
       for (const h of hops) {
         if (h.edges.length === 0) continue;
-        body.push(`### Hop ${h.hop} (${h.total}${atLeast(h.truncated)})`, ...h.edges.slice(0, 30).map((e) => edgeLine(e, fileLevel)));
+        body.push(`### Hop ${h.hop} (${h.total}${atLeast(h.truncated)})`, ...h.edges.slice(0, 30).map((e) => edgeLine(e, fileLevel) + lk(e.source, e.target)));
         if (h.total > Math.min(h.edges.length, 30)) body.push(`... and ${h.total - Math.min(h.edges.length, 30)}${atLeast(h.truncated)} more`);
       }
       if (truncated) body.push('', AT_LEAST_NOTE);
@@ -656,7 +674,8 @@ export async function handleGraphTool(
         const labelOf = store.labelsOf(path);
         const arrow = direction === 'callers' ? ' ← ' : ' → ';
         const rendered = path.map((k) => labelOf.get(k) ?? k).join(arrow);
-        return text(`# Path (${path.length - 1} hops)\n\n${rendered}\n\n${path.map((k) => `- \`${k}\``).join('\n')}${notes}`);
+        const lk = await nodeLinks(ctx, store, path);
+        return text(`# Path (${path.length - 1} hops)\n\n${rendered}\n\n${path.map((k) => `- \`${k}\`${lk(k)}`).join('\n')}${notes}`);
       }
 
       const nodes = reachable(store, fromKeys, maxDepth, direction, types, budget);
@@ -665,10 +684,11 @@ export async function handleGraphTool(
         : '';
       if (nodes.length === 0) return text(`No ${direction} reachable from "${from}" within ${maxDepth} hops.${stopped}${fromNote}`);
       const labelOf = store.labelsOf(nodes.map((n) => n.key));
+      const lk = await nodeLinks(ctx, store, nodes.map((n) => n.key));
       const byDepth = new Map<number, string[]>();
       for (const { key, depth } of nodes) {
         if (!byDepth.has(depth)) byDepth.set(depth, []);
-        byDepth.get(depth)!.push(`\`${labelOf.get(key) ?? key}\` (${key})`);
+        byDepth.get(depth)!.push(`\`${labelOf.get(key) ?? key}\` (${key})${lk(key)}`);
       }
       const sections = [...byDepth.entries()].sort((a, b) => a[0] - b[0])
         .map(([d, ks]) => `## Depth ${d}\n${ks.map((k) => `- ${k}`).join('\n')}`).join('\n\n');
@@ -696,8 +716,9 @@ export async function handleGraphTool(
         return src === undefined || identifierCount(src, n.label ?? n.id) <= 1;
       });
       if (dead.length === 0) return text(`# Dead code in ${repo}\n\nNo zero-caller entities found.`);
+      const lk = await linksFor(ctx, new Map(dead.slice(0, limit).filter((n) => n.file).map((n) => [n.id, { repo, file: n.file }] as const)));
       const rows = dead.slice(0, limit).map((n) =>
-        `- \`${n.label ?? n.id}\` (${n.type})${n.file ? ` — ${n.file}` : ''}`).join('\n');
+        `- \`${n.label ?? n.id}\` (${n.type})${n.file ? ` — ${n.file}` : ''}${lk(n.id)}`).join('\n');
       return text(`# Dead code in ${repo} (heuristic)\n\n${dead.length} zero-caller entit${dead.length === 1 ? 'y' : 'ies'}:\n\n${rows}${dead.length > limit ? `\n\n... and ${dead.length - limit} more` : ''}\n\n_Note: exported APIs, reflection, and dynamic dispatch can cause false positives._`);
     }
 
@@ -708,11 +729,21 @@ export async function handleGraphTool(
         const profile = await loadProfile(ctx.projectName, repo, resolvedKnowledgeConfig());
         if (!profile) return text(missingProfileText(repo));
         const ep = (xs: any[]) => xs?.length ? xs.map((e) => `  - ${e.type}: ${e.identifier} — ${e.description}`).join('\n') : '  - (none)';
+        // Entry points are LLM-written text: only those the graph has a source file for are linked.
+        const entries = profile.entryPoints ?? [];
+        let lk: LinkLines = () => '';
+        if (entries.length && sourcesRoot(ctx)) {
+          try {
+            const store = await getGraphStore(ctx.projectName, resolvedKnowledgeConfig());
+            const modules = store?.nodeTypes(entries.map((e) => `${repo}::${e}`));
+            lk = await linksFor(ctx, new Map(entries.filter((e) => modules?.get(`${repo}::${e}`) === 'module').map((e) => [e, { repo, file: e }] as const)));
+          } catch { /* no links: the profile is still answered */ }
+        }
         const body = [
           `# ${profile.name} — ${profile.role} (${profile.domain})`,
           '', profile.description, '',
           `**Tech:** ${profile.technologies?.join(', ') || 'unknown'}`,
-          `**Entry points:** ${profile.entryPoints?.join(', ') || 'unknown'}`,
+          `**Entry points:** ${profile.entryPoints?.join(', ') || 'unknown'}${lk(...entries)}`,
           '', '## Exposes', ep(profile.exposes), '', '## Consumes', ep(profile.consumes),
         ].join('\n');
         return text(body);
@@ -762,7 +793,8 @@ export async function handleGraphTool(
         minDegree: (args.minDegree as number | undefined) ?? 0,
       }, (args.limit as number | undefined) ?? 50);
       if (total === 0) return text('No entities match the given filters.');
-      const body = rows.map((m) => `- \`${m.label}\` (${m.type}, ${m.file}) — degree ${m.degree}  \`${m.key}\``).join('\n');
+      const lk = await nodeLinks(ctx, store, rows.map((m) => m.key));
+      const body = rows.map((m) => `- \`${m.label}\` (${m.type}, ${m.file}) — degree ${m.degree}  \`${m.key}\`${lk(m.key)}`).join('\n');
       return text(`# search_graph — ${total} match${total === 1 ? '' : 'es'}\n\n${body}${total > rows.length ? `\n\n... and ${total - rows.length} more` : ''}`);
     }
 
@@ -777,6 +809,8 @@ export async function handleGraphTool(
       if (!existsSync(repoPath)) return toolError(`Repo path not found: ${repoPath}`);
 
       let baseSha = args.baseSha as string | undefined;
+      // With the side index on, the graph's own commit: the entities below are the graph's.
+      if (!baseSha) baseSha = (await graphCommits(ctx, [repo]).catch(() => undefined))?.get(repo);
       if (!baseSha) {
         try {
           const meta = await blobs.getJson<{ lastIndexedSha?: string }>(`${repo}/index_meta.json`);
@@ -835,26 +869,34 @@ export async function handleGraphTool(
       const dependents = hops[0]?.edges ?? [];
       const depTotal = hops[0]?.total ?? 0;
       const plus = atLeast(hops[0]?.truncated ?? false);
+      // Paths: a file the index has not seen (added) is linked at HEAD, the rest at the indexed commit.
+      const pathKey = (f: string): string => `\0${f}`;
+      const lk = await nodeLinks(ctx, store, [
+        ...changedKeys.slice(0, 30), ...endpoints.slice(0, 30), ...dependents.slice(0, limit).flatMap((e) => [e.source, e.target]),
+      ], new Map([
+        ...changedFiles.slice(0, 30).map((f) => [pathKey(f), { repo, file: f, head: diff.added.includes(f) }] as const),
+        ...diff.deleted.slice(0, 30).map((f) => [pathKey(f), { repo, file: f }] as const),
+      ]));
 
       const lines = [
         `# Changes since ${baseSha.slice(0, 7)} — ${repo}`,
         '',
         `## Changed files: ${changedFiles.length} (+${diff.added.length} / ~${diff.modified.length})`,
-        ...changedFiles.slice(0, 30).map((f) => `- ${f}${wholeFile.includes(f) ? ' (not readable at the base — every entity in the file)' : ''}`),
+        ...changedFiles.slice(0, 30).map((f) => `- ${f}${wholeFile.includes(f) ? ' (not readable at the base — every entity in the file)' : ''}${lk(pathKey(f))}`),
         '',
         `## Deleted files: ${diff.deleted.length}`,
-        ...diff.deleted.slice(0, 30).map((f) => `- ${f}`),
+        ...diff.deleted.slice(0, 30).map((f) => `- ${f}${lk(pathKey(f))}`),
         '',
         `## Affected entities: ${changedKeys.length}`,
-        ...changedKeys.slice(0, 30).map((k) => `- \`${k}\`${unlocated.has(k) ? ' (declaration not found in the file — included to be safe)' : ''}`),
+        ...changedKeys.slice(0, 30).map((k) => `- \`${k}\`${unlocated.has(k) ? ' (declaration not found in the file — included to be safe)' : ''}${lk(k)}`),
       ];
       if (endpoints.length) {
-        lines.push('', `## File-level endpoints: ${endpoints.length} (cross-repo endpoints in modified files)`, ...endpoints.slice(0, 30).map((k) => `- \`${k}\``));
+        lines.push('', `## File-level endpoints: ${endpoints.length} (cross-repo endpoints in modified files)`, ...endpoints.slice(0, 30).map((k) => `- \`${k}\`${lk(k)}`));
       }
       lines.push(
         '',
         `## Dependents: ${depTotal}${plus} edges from ${depRepos.size} repo(s)`,
-        ...dependents.slice(0, limit).map((e) => edgeLine(e, fileLevel)),
+        ...dependents.slice(0, limit).map((e) => edgeLine(e, fileLevel) + lk(e.source, e.target)),
         ...(depTotal > Math.min(dependents.length, limit) ? [`... and ${depTotal - Math.min(dependents.length, limit)}${plus} more`] : []),
         ...(plus ? ['', AT_LEAST_NOTE] : []),
         ...(budget?.exhausted ? ['', `_Dependents not looked up: ${budget.explored} affected nodes exceed the traversal budget — diff against a closer baseSha._`] : []),

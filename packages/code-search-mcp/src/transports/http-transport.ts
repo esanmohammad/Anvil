@@ -59,6 +59,8 @@ export interface HttpTransportOptions {
   getHealth?: () => Record<string, unknown>;
   /** Detailed indexing status for GET /status */
   getStatus?: () => Record<string, unknown>;
+  /** Extra blocks for /admin/api/status only (may read storage). */
+  getAdminStatus?: () => Promise<Record<string, unknown>>;
   /** Refresh gauges that need async reads before GET /metrics renders. */
   collectMetrics?: () => Promise<void>;
   /** Handler for POST /index — allows triggering indexing via REST. Throw an
@@ -176,7 +178,7 @@ export async function startHttpTransport(opts: HttpTransportOptions): Promise<No
     // ── Admin JSON status (P7) — exposes paths + history, so authed ──
     if (path === '/admin/api/status' && req.method === 'GET') {
       if (config.authEnabled && !(await authenticate(req, res))) return;
-      const status = opts.getStatus?.() ?? {};
+      const status = { ...(opts.getStatus?.() ?? {}), ...(await opts.getAdminStatus?.() ?? {}) };
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({
         version: PACKAGE_VERSION,
