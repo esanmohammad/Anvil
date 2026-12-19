@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.0.1 - 2026-12-19
+
+### Fixed
+
+- Side index: the first run over a main table built by an older writer failed
+  verification (`chunks_side lacks index entityName_idx`) and published nothing.
+  The scalar indexes skipped any column that already had an index of any kind,
+  so `entityName`, which also carries the trigram full-text index, never got its
+  btree on new tables. Only a scalar index now counts: new tables, including the
+  side table, get `entityName_idx` like older mains.
+
 ## 1.0.0 - 2026-12-16
 
 First stable release.

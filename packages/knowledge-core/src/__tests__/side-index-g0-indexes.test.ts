@@ -58,4 +58,28 @@ describe('side table indexes at the first manifest', () => {
     });
   });
 
+  it('a main that already has a btree on entityName (built before its trigram index, as on older tables) bootstraps and publishes: the side gets the same scalar index', async (t) => {
+    await withKbFixture(t, async (f) => {
+      f.repo('r0', { 'src/a.ts': fn('alpha') + fn('beta') });
+      await withEnv({ CODE_SEARCH_SIDE_INDEX: undefined }, () => f.index()); // flag off
+      // An older writer built the scalar btree on entityName before the trigram FTS index existed.
+      const tg = resolveVectorTarget(f.project, f.config);
+      const lancedb = await import('@lancedb/lancedb');
+      const db = await lancedb.connect(tg.uri);
+      const tbl = await db.openTable('chunks');
+      const have = ((await tbl.listIndices()) as Array<{ name: string }>).map((i) => i.name);
+      if (!have.includes('entityName_idx')) await tbl.createIndex('entityName', { config: lancedb.Index.btree() });
+      tbl.close(); db.close();
+      assert.ok((await indexNames(f, 'chunks')).includes('entityName_idx'));
+      f.repo('r0', { 'src/a.ts': fn('alpha') + fn('gamma') }); // a change, so the run writes and verifies
+      await withEnv(SIDE_ENV, async () => {
+        await embedFromPath(f.project, { config: f.config });
+        const g = await manifestOf(f);
+        assert.ok(g, 'the run published a manifest (verification passed)');
+        assert.ok((await indexNames(f, 'chunks_side')).includes('entityName_idx'), 'the side has the btree on entityName');
+        assert.deepEqual(await indexNames(f, 'chunks_side'), await indexNames(f, 'chunks'));
+      });
+    });
+  });
+
 });

@@ -458,8 +458,12 @@ export class VectorStore implements VectorStorePort {
     ];
     try {
       await this.ensureColumns();
-      const existing: Array<{ columns?: string[] }> = await this.table.listIndices();
-      const indexed = new Set(existing.flatMap((i) => i.columns ?? []));
+      const existing: Array<{ columns?: string[]; indexType?: string }> = await this.table.listIndices();
+      // Only a scalar index counts: entityName also carries a trigram FTS
+      // index, and skipping the btree there left new tables (and every side
+      // table) without the entityName_idx that older tables have, so a side
+      // run over such a main failed verification ("chunks_side lacks index").
+      const indexed = new Set(existing.filter((i) => !/fts|inverted/i.test(i.indexType ?? '')).flatMap((i) => i.columns ?? []));
       const lancedb = await import('@lancedb/lancedb');
       for (const { col, kind } of wanted) {
         if (indexed.has(col)) continue; // already built; appends folded by optimizeIndexes()
