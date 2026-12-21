@@ -205,14 +205,15 @@ code still performs them in this version.
 ### 4.1 `walkDir`
 
 Recursive directory walker. `isSourceFile(name)`: `SOURCE_EXTENSIONS =
-.ts, .tsx, .js, .jsx, .py, .go, .rs, .java, .php` and the module variants
-`.mjs, .cjs, .mts, .cts` (parsed as JavaScript / TypeScript), plus the infra
+.ts, .tsx, .js, .jsx, .py, .go, .rs, .java, .php, .cs, .rb, .rake, .kt, .kts`
+and the module variants `.mjs, .cjs, .mts, .cts` (parsed as JavaScript /
+TypeScript), plus the infra
 formats `.sh, .bash, .yaml, .yml, .tf, .hcl, .toml` (whole-file chunks), and
 `SOURCE_FILENAMES = Dockerfile (+ Dockerfile.*), Makefile, Jenkinsfile`.
 `SKIP_DIRS = node_modules, dist, build, .git, vendor, __pycache__, .next`,
 plus any `chunking.ignorePatterns` segment (`isIgnoredPath`).
 
-`SOURCE_SET_VERSION` (currently 2) is bumped whenever the set of indexable
+`SOURCE_SET_VERSION` (currently 3) is bumped whenever the set of indexable
 files widens or narrows. A repo whose `index_meta.json` records another
 `sourceSetVersion` (absent = 1) gets one full walk on its next update: the
 git diff would never list an unedited file that just became indexable. The

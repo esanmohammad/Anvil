@@ -2,13 +2,14 @@
  * Tree-sitter AST parser — compiler-accurate entity extraction.
  *
  * Real AST parsing via web-tree-sitter (WASM). Supports TypeScript,
- * JavaScript, TSX, Go, Python, Rust, Java, and PHP.
+ * JavaScript, TSX, Go, Python, Rust, Java, PHP, C#, Ruby, and Kotlin.
  */
 
 import type { Node as TSNode, QueryMatch, Tree as TSTree } from 'web-tree-sitter';
 import { Parser as TSParser, Language as TSLanguage, Query as TSQuery } from 'web-tree-sitter';
 import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
 
 const require = createRequire(import.meta.url);
 
@@ -73,6 +74,14 @@ const GRAMMAR_MAP: Record<string, string> = {
   rust: 'tree-sitter-rust.wasm',
   java: 'tree-sitter-java.wasm',
   php: 'tree-sitter-php.wasm',
+  csharp: 'tree-sitter-c-sharp.wasm',
+  ruby: 'tree-sitter-ruby.wasm',
+};
+
+/** Grammars outside @vscode/tree-sitter-wasm: language → path of the .wasm shipped in this package's
+ *  `grammars/` (tree-sitter-kotlin 1.1.0, MIT, licence beside it). */
+const EXTERNAL_GRAMMARS: Record<string, string> = {
+  kotlin: fileURLToPath(new URL('../grammars/tree-sitter-kotlin.wasm', import.meta.url)),
 };
 
 let parserReady = false;
@@ -89,11 +98,12 @@ async function getParserAndLang(language: string): Promise<{ parser: TSParser; l
   if (languageParsers.has(language)) return languageParsers.get(language)!;
 
   const wasmFile = GRAMMAR_MAP[language];
-  if (!wasmFile) return null;
+  const external = EXTERNAL_GRAMMARS[language];
+  if (!wasmFile && !external) return null;
 
   try {
     // Grammars built for the web-tree-sitter ABI in use (14/15).
-    const wasmPath = require.resolve(`@vscode/tree-sitter-wasm/wasm/${wasmFile}`);
+    const wasmPath = external ?? require.resolve(`@vscode/tree-sitter-wasm/wasm/${wasmFile}`);
     const lang = await TSLanguage.load(wasmPath);
     const parser = new TSParser();
     parser.setLanguage(lang);
@@ -289,6 +299,81 @@ const PHP_QUERIES: LanguageQueries = {
   `,
 };
 
+const CSHARP_QUERIES: LanguageQueries = {
+  entities: `
+    (namespace_declaration name: (_) @name) @entity
+    (file_scoped_namespace_declaration name: (_) @name) @entity
+    (class_declaration name: (identifier) @name) @entity
+    (interface_declaration name: (identifier) @name) @entity
+    (struct_declaration name: (identifier) @name) @entity
+    (enum_declaration name: (identifier) @name) @entity
+    (record_declaration name: (identifier) @name) @entity
+    (method_declaration name: (identifier) @name) @entity
+    (property_declaration name: (identifier) @name) @entity
+  `,
+  imports: `
+    (using_directive !name [(identifier) (qualified_name)] @source) @import
+    (using_directive name: (_) (qualified_name) @source) @import
+  `,
+  calls: `
+    (invocation_expression function: (identifier) @callee) @call
+    (invocation_expression function: (generic_name (identifier) @callee)) @call
+    (invocation_expression function: (member_access_expression name: (identifier) @callee)) @call
+    (invocation_expression function: (member_access_expression name: (generic_name (identifier) @callee))) @call
+  `,
+  typeRefs: `
+    (parameter type: (identifier) @type)
+    (method_declaration returns: (identifier) @type)
+    (property_declaration type: (identifier) @type)
+    (variable_declaration type: (identifier) @type)
+    (object_creation_expression type: (identifier) @type)
+    (base_list (identifier) @type)
+    (type_argument_list (identifier) @type)
+  `,
+};
+
+const RUBY_QUERIES: LanguageQueries = {
+  entities: `
+    (class name: (constant) @name) @entity
+    (class name: (scope_resolution name: (constant) @name)) @entity
+    (module name: (constant) @name) @entity
+    (module name: (scope_resolution name: (constant) @name)) @entity
+    (method name: [(identifier) (setter)] @name) @entity
+    (singleton_method name: [(identifier) (setter)] @name) @entity
+  `,
+  imports: `
+    (call method: (identifier) @_fn arguments: (argument_list . (string (string_content) @source)) (#match? @_fn "^require(_relative)?$")) @import
+  `,
+  calls: `
+    (call method: (identifier) @callee) @call
+  `,
+  typeRefs: `
+    (superclass (constant) @type)
+    (call receiver: (constant) @type)
+    (call method: (identifier) @_fn arguments: (argument_list (constant) @type) (#match? @_fn "^(include|extend|prepend)$"))
+  `,
+};
+
+const KOTLIN_QUERIES: LanguageQueries = {
+  entities: `
+    (class_declaration name: (identifier) @name) @entity
+    (object_declaration name: (identifier) @name) @entity
+    (function_declaration name: (identifier) @name) @entity
+    (source_file (property_declaration (variable_declaration (identifier) @name)) @entity)
+    (class_body (property_declaration (variable_declaration (identifier) @name)) @entity)
+  `,
+  imports: `
+    (import (qualified_identifier) @source) @import
+  `,
+  calls: `
+    (call_expression (identifier) @callee) @call
+    (call_expression (navigation_expression (identifier) @callee .)) @call
+  `,
+  typeRefs: `
+    (user_type (identifier) @type .)
+  `,
+};
+
 function queriesForLanguage(language: string): LanguageQueries | null {
   switch (language) {
     case 'typescript':
@@ -306,6 +391,12 @@ function queriesForLanguage(language: string): LanguageQueries | null {
       return JAVA_QUERIES;
     case 'php':
       return PHP_QUERIES;
+    case 'csharp':
+      return CSHARP_QUERIES;
+    case 'ruby':
+      return RUBY_QUERIES;
+    case 'kotlin':
+      return KOTLIN_QUERIES;
     default:
       return null;
   }
@@ -340,10 +431,31 @@ const NODE_TYPE_TO_ENTITY: Record<string, EntityType> = {
   // PHP (uses same names as TS for class/interface + 'trait_declaration')
   function_definition_php: 'function',
   trait_declaration: 'trait',
+  // C#, Kotlin (classes, interfaces and enums of both reuse the names above)
+  namespace_declaration: 'module',
+  file_scoped_namespace_declaration: 'module',
+  struct_declaration: 'struct',
+  record_declaration: 'class',
+  object_declaration: 'class',
 };
 
-function detectEntityType(node: TSNode, _language: string): EntityType {
+/** Kotlin `class_declaration` also covers `interface` and `enum class`. */
+function kotlinClassType(node: TSNode): EntityType {
+  if (node.children.some((c) => c.type === 'interface')) return 'interface';
+  const modifiers = node.namedChildren.find((c) => c.type === 'modifiers');
+  if (modifiers?.namedChildren.some((c) => c.type === 'class_modifier' && c.text === 'enum')) return 'enum';
+  return 'class';
+}
+
+function detectEntityType(node: TSNode, language: string): EntityType {
   const t = node.type;
+
+  // C#, Ruby, Kotlin
+  if (language === 'csharp' && t === 'property_declaration') return 'method'; // a member: parented to its type
+  if (language === 'kotlin' && t === 'class_declaration') return kotlinClassType(node);
+  if (language === 'kotlin' && t === 'property_declaration') return node.parent?.type === 'class_body' ? 'method' : 'const';
+  if (language === 'ruby' && t === 'module') return 'module';
+  if (language === 'ruby' && t === 'method') return 'function'; // a method once it sits in a class or module
 
   // Direct mapping
   const mapped = NODE_TYPE_TO_ENTITY[t];
@@ -420,7 +532,21 @@ function isExported(entityNode: TSNode, language: string, content: string): bool
     return false;
   }
 
-  // Python/PHP: no export concept — treat all top-level as exported
+  // C#: public (a namespace, and an interface's members, always)
+  if (language === 'csharp') {
+    if (entityNode.type.endsWith('namespace_declaration')) return true;
+    if (entityNode.parent?.parent?.type === 'interface_declaration') return true;
+    return entityNode.namedChildren.some((c) => c.type === 'modifier' && c.text === 'public');
+  }
+
+  // Kotlin: public unless marked private / protected / internal
+  if (language === 'kotlin') {
+    const visibility = entityNode.namedChildren.find((c) => c.type === 'modifiers')
+      ?.namedChildren.find((c) => c.type === 'visibility_modifier');
+    return !visibility || visibility.text === 'public';
+  }
+
+  // Python/PHP/Ruby: no export concept — treat all top-level as exported
   return true;
 }
 
@@ -431,13 +557,34 @@ function isExported(entityNode: TSNode, language: string, content: string): bool
 const FUNCTION_NODES = new Set([
   'function_declaration', 'function_definition', 'function_item', 'method_definition',
   'method_declaration', 'arrow_function', 'function_expression',
+  'method', 'singleton_method', // Ruby
 ]);
+
+/** Nodes that hold the members of a C#, Ruby or Kotlin type. A Ruby
+ *  `class << self` is not one: its methods belong to the enclosing class. */
+const TYPE_CONTAINERS: Record<string, ReadonlySet<string>> = {
+  csharp: new Set(['class_declaration', 'interface_declaration', 'struct_declaration', 'record_declaration', 'enum_declaration']),
+  ruby: new Set(['class', 'module']),
+  kotlin: new Set(['class_declaration', 'object_declaration']),
+};
+
+/** Name of a C#, Ruby or Kotlin type: its `name` field; the last segment of a Ruby `A::B`.
+ *  Undefined for an unnamed one (a Kotlin `companion object`). */
+function typeName(node: TSNode): string | undefined {
+  const name = node.childForFieldName('name');
+  return (name?.type === 'scope_resolution' ? name.childForFieldName('name') : name)?.text;
+}
 
 /** Name of the class / impl a definition sits in directly — undefined when a
  *  function body comes first (a nested function is not a method). */
-function enclosingClassName(node: TSNode): string | undefined {
+function enclosingClassName(node: TSNode, language: string): string | undefined {
+  const containers = TYPE_CONTAINERS[language];
   for (let cursor = node.parent; cursor; cursor = cursor.parent) {
     if (FUNCTION_NODES.has(cursor.type)) return undefined;
+    if (containers?.has(cursor.type)) {
+      const name = typeName(cursor);
+      if (name) return name;
+    }
     if (cursor.type === 'class_definition' || cursor.type === 'impl_item') {
       return cursor.namedChildren.find((c) => c.type === 'identifier' || c.type === 'type_identifier')?.text;
     }
@@ -452,7 +599,15 @@ function isLocal(node: TSNode): boolean {
   return false;
 }
 
-function findContainingEntity(node: TSNode): string | undefined {
+function findContainingEntity(node: TSNode, language: string): string | undefined {
+  const containers = TYPE_CONTAINERS[language];
+  if (containers) {
+    for (let cursor = node.parent; cursor; cursor = cursor.parent) {
+      const name = containers.has(cursor.type) ? typeName(cursor) : undefined;
+      if (name) return name;
+    }
+    return undefined;
+  }
   let cursor: TSNode | null = node.parent;
   while (cursor) {
     const t = cursor.type;
@@ -483,7 +638,8 @@ function extractSignature(entityNode: TSNode, entityType: EntityType, _content: 
   // Find the parameters node
   const params = entityNode.namedChildren.find(
     (c) => c.type === 'formal_parameters' || c.type === 'parameters' ||
-           c.type === 'parameter_list' || c.type === 'typed_parameters',
+           c.type === 'parameter_list' || c.type === 'typed_parameters' ||
+           c.type === 'method_parameters' || c.type === 'function_value_parameters',
   );
 
   // Find return type annotation if present
@@ -564,7 +720,9 @@ function parseImportMatches(
     // Strip quotes from source
     let source = sourceCapture.node.text.replace(/^['"`]|['"`]$/g, '');
     const startLine = (importCapture ?? sourceCapture).node.startPosition.row;
-    const isRelative = source.startsWith('./') || source.startsWith('../');
+    // Ruby `require_relative 'x'` is relative to the file whatever the path looks like.
+    const isRelative = source.startsWith('./') || source.startsWith('../') ||
+      (language === 'ruby' && match.captures.some((c) => c.name === '_fn' && c.node.text === 'require_relative'));
 
     // Extract named imports for TS/JS
     const names: string[] = [];
@@ -733,7 +891,7 @@ export async function parseFile(
     const name = nameCapture.node.text;
     let type = detectEntityType(entityNode, language);
     // Python `def` in a class, Rust `fn` in an impl: methods of that type.
-    if (type === 'function' && enclosingClassName(entityNode)) type = 'method';
+    if (type === 'function' && enclosingClassName(entityNode, language)) type = 'method';
     const startLine = entityNode.startPosition.row;
     const endLine = entityNode.endPosition.row;
 
@@ -754,7 +912,7 @@ export async function parseFile(
 
     const hasExportCapture = match.captures.some((c) => c.name === 'export');
     const exported = hasExportCapture || isExported(entityNode, language, content);
-    const parentName = type === 'method' ? findContainingEntity(entityNode) : undefined;
+    const parentName = type === 'method' ? findContainingEntity(entityNode, language) : undefined;
     const signature = extractSignature(entityNode, type, content);
     const body = content.slice(entityNode.startIndex, entityNode.endIndex);
 
@@ -910,5 +1068,5 @@ export async function computeStructuralHash(
 
 /** Returns the list of languages supported by the Tree-sitter parser. */
 export function supportedLanguages(): string[] {
-  return Object.keys(GRAMMAR_MAP);
+  return [...Object.keys(GRAMMAR_MAP), ...Object.keys(EXTERNAL_GRAMMARS)];
 }

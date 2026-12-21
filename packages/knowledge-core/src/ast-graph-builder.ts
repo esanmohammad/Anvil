@@ -166,6 +166,16 @@ function extractInheritance(line: string, lang: string): string[] {
     if (ext) parents.push(ext[1]);
     const impl = line.match(/class\s+\w+(?:\s+extends\s+\w+)?\s+implements\s+([\w,\s]+)/);
     if (impl) parents.push(...impl[1].split(',').map((s) => s.trim()).filter(Boolean));
+  } else if (lang === 'csharp' || lang === 'kotlin') {
+    // `class A : Base, IFace` / `class A(val x: Int) : Base(), IFace`: bases and interfaces share one list.
+    const m = line.match(/\b(?:class|struct|interface|record|object)\s+\w+(?:<[^>]*>)?(?:\s*\([^)]*\))?\s*:\s*([^{]+)/);
+    if (m) {
+      parents.push(...m[1].split(/\bwhere\b/)[0].replace(/<[^>]*>|\([^)]*\)/g, '').split(',')
+        .map((s) => s.trim().split('.').pop() ?? '').filter(Boolean));
+    }
+  } else if (lang === 'ruby') {
+    const m = line.match(/^class\s+[\w:]+\s*<\s*([\w:]+)/);
+    if (m) parents.push(m[1].split('::').pop()!);
   }
   return parents;
 }

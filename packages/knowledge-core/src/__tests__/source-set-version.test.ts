@@ -17,6 +17,7 @@ import assert from 'node:assert/strict';
 import { buildKBFromPath, embedFromPath, invalidateRetriever } from '@esankhan3/anvil-knowledge-core';
 import type { CodeChunk } from '@esankhan3/anvil-knowledge-core';
 import { iterateRepoChunks } from '../repo-chunks.js';
+import { SOURCE_SET_VERSION } from '../file-walker.js';
 import { fn, withKbFixture } from './kb-fixture.js';
 import type { KbFixture } from './kb-fixture.js';
 
@@ -81,7 +82,7 @@ async function scenario(f: KbFixture, side: boolean): Promise<void> {
   const embeddedBefore = f.embedded();
   const up = await run(f);
   assert.ok(!up.logs.some((m) => m.includes('Skipping svc')), 'svc (unchanged sha) is not skipped');
-  assert.ok(up.logs.some((m) => m.includes('Re-indexing svc — indexable file types changed (source set v1 → v2)')), 'svc re-index reason logged');
+  assert.ok(up.logs.some((m) => m.includes(`Re-indexing svc — indexable file types changed (source set v1 → v${SOURCE_SET_VERSION})`)), 'svc re-index reason logged');
   const staleOf = (repo: string) => up.stale.filter((s) => s.repoName === repo).map((s) => s.filePath).sort();
   assert.deepEqual(staleOf('svc'), [SVC_MJS], 'svc: only the .mjs is re-chunked');
   assert.deepEqual(staleOf('web'), [WEB_MJS, 'src/c.ts'].sort(), 'web: the edited file and the .mjs, nothing else');
@@ -112,7 +113,7 @@ async function scenario(f: KbFixture, side: boolean): Promise<void> {
   }
   for (const repo of ['svc', 'web']) {
     const meta = await readMeta(f, repo);
-    assert.equal(meta.sourceSetVersion, 2, `${repo}: sourceSetVersion stamped`);
+    assert.equal(meta.sourceSetVersion, SOURCE_SET_VERSION, `${repo}: sourceSetVersion stamped`);
     assert.ok((repo === 'svc' ? SVC_MJS : WEB_MJS) in (meta.files ?? {}), `${repo}: fileIndex has the .mjs`);
   }
 

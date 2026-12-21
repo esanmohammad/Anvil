@@ -9,7 +9,7 @@ store, hybrid retrieval, project graph, structural hashing, repo profiling.
 
 ### Chunking + walking + AST
 - `chunkRepo` / `chunkChangedFiles` (`src/chunker.ts`) — splits files at
-  definition boundaries: from tree-sitter for the 8 parsed languages
+  definition boundaries: from tree-sitter for the 11 parsed languages
   (top-level definitions and class members, `parentEntity` = the class;
   in JS/TS also every top-level `const` / `let` / `var` — `entityType`
   `const`, or `function` for a function value — except `require(…)`
@@ -31,9 +31,13 @@ store, hybrid retrieval, project graph, structural hashing, repo profiling.
   detection, import extraction (`import … from` and `require(…)`).
 - `initTreeSitter` / `parseFile` / `supportedLanguages`
   (`src/tree-sitter-parser.ts`) — `web-tree-sitter` WASM parsing for TS,
-  JS, TSX, Go, Python, Rust, Java, PHP; grammars from
-  `@vscode/tree-sitter-wasm`, queries compiled once per grammar. A grammar
-  that fails to load is reported once and callers fall back to regex.
+  JS, TSX, Go, Python, Rust, Java, PHP, C#, Ruby, Kotlin; grammars from
+  `@vscode/tree-sitter-wasm` (Kotlin: `grammars/tree-sitter-kotlin.wasm`, vendored, MIT), queries compiled once per
+  grammar. A grammar that fails to load is reported once and callers fall
+  back to regex. C# properties and Kotlin class properties are `method`
+  entities with their type as parent; C# namespaces and Ruby modules are
+  `module`; a Ruby bare call with no receiver or arguments parses as an
+  identifier, so it is not a call site.
   Entities (with `local` = inside a function body), imports, call sites
   and type references (AST type identifiers, `new X`, capitalised JSX
   tags; Go `pkg.Type` keeps `pkg` as `qualifier`), each with its innermost

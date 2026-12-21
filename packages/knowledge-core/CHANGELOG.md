@@ -1,5 +1,25 @@
 # Changelog
 
+## 1.0.2 - 2026-12-21
+
+### Added
+
+- C# (`.cs`), Ruby (`.rb`, `.rake`) and Kotlin (`.kt`, `.kts`) symbol extraction
+  with tree-sitter: namespaces, classes, interfaces, structs, enums, records,
+  modules, methods (Ruby `def self.x` included), properties, functions and
+  objects become entities and chunk boundaries, with imports, calls, type
+  references and inheritance in the AST graph. These files were not indexed
+  before, so exact-symbol search could not find their definitions. The Kotlin
+  grammar is vendored in `grammars/` (tree-sitter-kotlin 1.1.0, MIT, licence
+  beside it), so installing needs no native build.
+
+### Changed
+
+- Files of those languages are re-split once after upgrading: the set of
+  indexable files changed (`SOURCE_SET_VERSION` 3), so each repo gets one full
+  walk, and only files that were not indexed before are chunked and embedded.
+  Unchanged files of every other language keep their chunks and vectors.
+
 ## 1.0.1 - 2026-12-19
 
 ### Fixed
