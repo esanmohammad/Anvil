@@ -16,6 +16,8 @@ export interface RunOptions {
   signal?: AbortSignal;
   /** Default 10 s. */
   killGraceMs?: number;
+  /** Characters of each of stdout and stderr kept (default 64 KiB); output past it is dropped. */
+  outCap?: number;
 }
 export interface RunResult { code: number | null; stdout: string; stderr: string }
 export type RunFn = (cmd: string, args: string[], opts: RunOptions) => Promise<RunResult>;
@@ -49,8 +51,12 @@ export const runNice: RunFn = (cmd, args, opts) => new Promise<RunResult>((resol
     kill('SIGTERM');
     killTimer = setTimeout(() => kill('SIGKILL'), opts.killGraceMs ?? 10_000);
   };
-  child.stdout!.on('data', (d: Buffer) => { if (stdout.length < OUT_CAP) stdout += d.toString(); });
-  child.stderr!.on('data', (d: Buffer) => { if (stderr.length < OUT_CAP) stderr += d.toString(); });
+  const cap = opts.outCap ?? OUT_CAP;
+  // setEncoding decodes across chunk boundaries: a multi-byte character split between two reads stays whole.
+  child.stdout!.setEncoding('utf8');
+  child.stderr!.setEncoding('utf8');
+  child.stdout!.on('data', (d: string) => { if (stdout.length < cap) stdout += d; });
+  child.stderr!.on('data', (d: string) => { if (stderr.length < cap) stderr += d; });
   child.on('error', (e) => done(null, `spawn failed: ${e.message}`));
   child.on('close', (code) => done(code));
   if (opts.signal?.aborted) onAbort();
@@ -58,11 +64,11 @@ export const runNice: RunFn = (cmd, args, opts) => new Promise<RunResult>((resol
 });
 
 /** One process with a hard timeout (TERM, then KILL later); never throws on a non-zero exit. */
-export async function runTimed(run: RunFn, cmd: string, args: string[], env: Record<string, string>, timeoutMs: number, cwd?: string): Promise<RunResult & { timedOut: boolean }> {
+export async function runTimed(run: RunFn, cmd: string, args: string[], env: Record<string, string>, timeoutMs: number, cwd?: string, outCap?: number): Promise<RunResult & { timedOut: boolean }> {
   const ctl = new AbortController();
   const t = setTimeout(() => ctl.abort(), timeoutMs);
   try {
-    const r = await run(cmd, args, { env, cwd, signal: ctl.signal });
+    const r = await run(cmd, args, { env, cwd, signal: ctl.signal, outCap });
     return { ...r, timedOut: ctl.signal.aborted };
   } finally {
     clearTimeout(t);

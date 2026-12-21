@@ -1,5 +1,16 @@
 # Changelog
 
+## 2.0.1 - 2026-12-21
+
+### Fixed
+
+- `list_tree` and `read_file` show only the files git tracks at the commit
+  being served (default branch or a `ref`). Untracked or ignored files in a
+  clone's working tree are treated as not existing: not listed, not counted
+  against `maxEntries`, and `read_file` answers "Not found" for them. Where git
+  cannot give the list (not a repository, no commit), the working tree is
+  listed as before.
+
 ## 2.0.0 - 2026-12-16
 
 Depends on `@esankhan3/anvil-knowledge-core` 1.0.0.
