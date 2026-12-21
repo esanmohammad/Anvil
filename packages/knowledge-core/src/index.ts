@@ -67,6 +67,7 @@ export {
   parseFile,
   parseFiles,
   supportedLanguages,
+  treeSitterFallbackCount,
 } from './tree-sitter-parser.js';
 export type {
   TreeSitterEntity,

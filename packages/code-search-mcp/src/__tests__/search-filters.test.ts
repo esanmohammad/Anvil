@@ -140,6 +140,7 @@ describe('buildSearchFilter', () => {
     for (const v of ['C#', 'cs', 'csharp']) assert.equal(where(v), "(language = 'csharp')", v);
     for (const v of ['Ruby', 'rb', 'rake']) assert.equal(where(v), "(language = 'ruby')", v);
     for (const v of ['Kotlin', 'kt']) assert.equal(where(v), "(language = 'kotlin')", v);
+    for (const v of ['Gradle Kotlin DSL', 'gradle_kotlin_dsl']) assert.equal(where(v), "((language = 'kotlin' AND filePath LIKE '%.gradle.kts'))", v);
   });
 
   it('ORs languages, ANDs paths, and labels both', () => {
@@ -172,7 +173,7 @@ describe('buildSearchFilter', () => {
     delete process.env.CODE_SEARCH_FILE_TOOLS;
     const f = buildSearchFilter(['Lua', 'Perl'], undefined, 'zz');
     assert.ok('empty' in f);
-    assert.equal(f.empty, 'No results for "zz": the search index holds no Lua, Perl files (it holds Go, TypeScript, TSX, JavaScript, Python, PHP, Java, Rust, C#, Ruby, Kotlin, Shell, YAML, HCL, TOML, Dockerfile, Makefile, Groovy).');
+    assert.equal(f.empty, 'No results for "zz": the search index holds no Lua, Perl files (it holds Go, TypeScript, TSX, JavaScript, Python, PHP, Java, Rust, C#, Ruby, Kotlin, Gradle Kotlin DSL, Shell, YAML, HCL, TOML, Dockerfile, Makefile, Groovy).');
     process.env.CODE_SEARCH_FILE_TOOLS = '1';
     try {
       assert.match((buildSearchFilter(['Perl'], undefined, 'zz') as { empty: string }).empty, / grep_code searches files of every language\.$/);

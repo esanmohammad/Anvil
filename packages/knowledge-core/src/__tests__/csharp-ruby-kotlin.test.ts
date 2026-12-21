@@ -9,7 +9,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { buildAstGraph, chunkRepo, parseFile, supportedLanguages } from '@esankhan3/anvil-knowledge-core';
+import { buildAstGraph, chunkRepo, parseFile, supportedLanguages, treeSitterFallbackCount } from '@esankhan3/anvil-knowledge-core';
 import type { CodeChunk, TreeSitterEntity } from '@esankhan3/anvil-knowledge-core';
 import { isSourceFile, langFromExt } from '../file-walker.js';
 import { withKbFixture } from './kb-fixture.js';
@@ -281,5 +281,139 @@ describe('exact-symbol search ranks the defining file first', () => {
       assert.equal(rb[0]?.filePath, 'lib/shop/ledger.rb', `Ruby top hit: ${rb.map((c) => c.filePath)}`);
       assert.equal(rb[0]?.entityName, 'reconcile_entries');
     });
+  });
+});
+
+describe('parseFile: member and declaration gaps', () => {
+  it('C#: constructors, fields, events and delegates', async () => {
+    const src = [
+      'public delegate int TopHandler(string s);', // 0
+      'class A {',                                 // 1
+      '  private int _a, _b;',                     // 2
+      '  public event EventHandler Changed;',      // 3
+      '  public event EventHandler Raised { add {} remove {} }', // 4
+      '  public delegate void Handler(int x);',    // 5
+      '  public A(int x) { _a = x; }',             // 6
+      '}',
+      '',
+    ].join('\n');
+    const r = await parseFile('A.cs', src, 'csharp');
+    assert.ok(r);
+    const want: Want[] = [
+      ['TopHandler', 'type', 0, 0],
+      ['_a', 'method', 2, 2, 'A'],
+      ['_b', 'method', 2, 2, 'A'],
+      ['Changed', 'method', 3, 3, 'A'],
+      ['Raised', 'method', 4, 4, 'A'],
+      ['Handler', 'type', 5, 5],
+      ['A', 'method', 6, 6, 'A'],
+    ];
+    for (const [name, type, start, end, parent] of want) {
+      const e = find(r.entities, name, start);
+      assert.ok(e, `${name}@${start} missing from ${r.entities.map((x) => `${x.name}@${x.startLine}`)}`);
+      assert.equal(e.type, type, `${name} type`);
+      assert.equal(e.endLine, end, `${name} end line`);
+      assert.equal(e.parent, parent, `${name} parent`);
+    }
+  });
+
+  it('Kotlin: typealias', async () => {
+    const r = await parseFile('A.kt', 'typealias Names = List<String>\n\nclass A\n', 'kotlin');
+    const e = r && find(r.entities, 'Names', 0);
+    assert.ok(e, 'typealias entity');
+    assert.equal(e.type, 'type');
+  });
+
+  it('Ruby: methods after private / protected, and `private def`, are not exported', async () => {
+    const src = [
+      'class K',            // 0
+      '  def a; end',       // 1
+      '  private',          // 2
+      '  def b; end',       // 3
+      '  def c; end',       // 4
+      '  public',           // 5
+      '  def d; end',       // 6
+      '  protected',        // 7
+      '  def e; end',       // 8
+      '  private def f; end', // 9
+      '  def self.g; end',  // 10
+      'end',
+      '',
+    ].join('\n');
+    const r = await parseFile('k.rb', src, 'ruby');
+    assert.ok(r);
+    const exported = Object.fromEntries(r.entities.map((e) => [e.name, e.isExported]));
+    assert.deepEqual(exported, { K: true, a: true, b: false, c: false, d: true, e: false, f: false, g: true });
+  });
+});
+
+describe('parse budget', () => {
+  it('a pathological Kotlin file falls back to regex quickly, in the chunker and the graph builder', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'kc-budget-'));
+    try {
+      // One-line classes: this grammar's parse time is quadratic in them (8k lines ≈ 12 s unbounded).
+      const src = Array.from({ length: 8000 }, () => 'class C { val a = 1 }').join('\n') + '\n';
+      writeFileSync(join(root, 'Gen.kt'), src);
+      const before = treeSitterFallbackCount();
+      let t0 = Date.now();
+      assert.equal(await parseFile('Gen.kt', src, 'kotlin'), null);
+      assert.ok(Date.now() - t0 < 5000, `gave up in ${Date.now() - t0} ms`);
+      assert.equal(treeSitterFallbackCount(), before + 1);
+      t0 = Date.now();
+      const { chunks } = await chunkRepo(root, 'repo', 'p', { maxTokens: 500 });
+      assert.ok(chunks.length > 0, 'regex chunking still produces chunks');
+      const g = await buildAstGraph(root, {});
+      assert.ok(g.nodes.some((n) => n.id === 'Gen.kt'), 'the file is a graph node');
+      assert.ok(Date.now() - t0 < 10000, `chunker + graph took ${Date.now() - t0} ms`);
+      assert.ok(treeSitterFallbackCount() >= before + 3, 'each path counted its fallback');
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it('source over the size cap is not parsed', async () => {
+    const before = treeSitterFallbackCount();
+    const src = 'x'.repeat(2_000_001);
+    assert.equal(await parseFile('huge.ts', src, 'typescript'), null);
+    assert.equal(treeSitterFallbackCount(), before + 1);
+    assert.ok(await parseFile('ok.ts', 'export function ok() { return 1; }\n', 'typescript'), 'normal file still parses');
+  });
+});
+
+describe('graph: inheritance lists and the file cap', () => {
+  it('C# / Kotlin base lists with nested generics and calls; a where clause is ignored', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'kc-inherit-'));
+    try {
+      writeFileSync(join(root, 'Types.cs'), [
+        'class Base {}', 'class IFace {}', 'class Marker {}', 'class T {}', 'class List {}',
+        'class A : Base<List<T>>, IFace<Marker, T> {}',
+        'class W<X> : Base where X : Marker, new() {}',
+        '',
+      ].join('\n'));
+      writeFileSync(join(root, 'Types.kt'), [
+        'open class Base', 'interface I', 'open class Other', 'class Arg',
+        'class K(val x: Int) : Base(Arg()), I',
+        '',
+      ].join('\n'));
+      const g = await buildAstGraph(root, {});
+      const inherits = (from: string): string[] =>
+        g.links.filter((e) => e.type === 'inherits' && e.source === from).map((e) => e.target.split('::')[1]).sort();
+      assert.deepEqual(inherits('Types.cs::A'), ['Base', 'IFace']);
+      assert.deepEqual(inherits('Types.cs::W'), ['Base']);
+      assert.deepEqual(inherits('Types.kt::K'), ['Base', 'I']);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it('over the file cap, files of the earlier languages are kept before C#, Ruby and Kotlin', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'kc-cap-'));
+    try {
+      // Walk order is alphabetical: the new-language files come first.
+      for (const f of ['a1.cs', 'a2.rb', 'a3.kt']) writeFileSync(join(root, f), 'class Q {}\n');
+      writeFileSync(join(root, 'b1.go'), 'package main\n\nfunc One() {}\n');
+      writeFileSync(join(root, 'b2.ts'), 'export function two() { return 2; }\n');
+      const g = await buildAstGraph(root, { maxFiles: 2 });
+      const modules = g.nodes.filter((n) => n.type === 'module').map((n) => n.id).sort();
+      assert.deepEqual(modules, ['b1.go', 'b2.ts']);
+      const all = await buildAstGraph(root, { maxFiles: 10 });
+      assert.equal(all.nodes.filter((n) => n.type === 'module').length, 5, 'under the cap nothing is dropped');
+    } finally { rmSync(root, { recursive: true, force: true }); }
   });
 });

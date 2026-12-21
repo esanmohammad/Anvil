@@ -96,6 +96,7 @@ export async function initTreeSitter(): Promise<void> {
 
 async function getParserAndLang(language: string): Promise<{ parser: TSParser; lang: TSLanguage } | null> {
   if (languageParsers.has(language)) return languageParsers.get(language)!;
+  if (grammarLoadWarned.has(language)) return null; // failed before: not retried for every file
 
   const wasmFile = GRAMMAR_MAP[language];
   const external = EXTERNAL_GRAMMARS[language];
@@ -121,6 +122,32 @@ async function getParserAndLang(language: string): Promise<{ parser: TSParser; l
   }
 }
 const grammarLoadWarned = new Set<string>();
+
+// ---------------------------------------------------------------------------
+// Parse budget
+// ---------------------------------------------------------------------------
+
+/** Longest a file may take to parse. Normal files parse in a fraction of this (16k lines of
+ *  TypeScript, 1 MB: 161 ms; 15k lines of Kotlin: 48 ms; 12k lines of C#: 73 ms), but a grammar
+ *  can be quadratic on generated code (Kotlin: 4k one-line classes take 3 s, 8k take 12 s). */
+const PARSE_BUDGET_MS = 1500;
+/** Source larger than this (chars) is not parsed: minified bundles and data dumps, not code. */
+const MAX_PARSE_CHARS = 2_000_000;
+
+let parseFallbacks = 0;
+const parseFallbackWarned = new Set<string>();
+
+/** How many files tree-sitter gave up on (over the size cap or the time budget) in this process. */
+export function treeSitterFallbackCount(): number {
+  return parseFallbacks;
+}
+
+function noteParseFallback(filePath: string, why: string): void {
+  parseFallbacks++;
+  if (parseFallbackWarned.has(filePath)) return;
+  parseFallbackWarned.add(filePath);
+  console.error(`[knowledge-core] tree-sitter skipped ${filePath} (${why}); using regex extraction`);
+}
 
 // ---------------------------------------------------------------------------
 // Query patterns per language
@@ -310,6 +337,11 @@ const CSHARP_QUERIES: LanguageQueries = {
     (record_declaration name: (identifier) @name) @entity
     (method_declaration name: (identifier) @name) @entity
     (property_declaration name: (identifier) @name) @entity
+    (constructor_declaration name: (identifier) @name) @entity
+    (field_declaration (variable_declaration (variable_declarator name: (identifier) @name))) @entity
+    (event_field_declaration (variable_declaration (variable_declarator name: (identifier) @name))) @entity
+    (event_declaration name: (identifier) @name) @entity
+    (delegate_declaration name: (identifier) @name) @entity
   `,
   imports: `
     (using_directive !name [(identifier) (qualified_name)] @source) @import
@@ -361,6 +393,7 @@ const KOTLIN_QUERIES: LanguageQueries = {
     (function_declaration name: (identifier) @name) @entity
     (source_file (property_declaration (variable_declaration (identifier) @name)) @entity)
     (class_body (property_declaration (variable_declaration (identifier) @name)) @entity)
+    (type_alias type: (identifier) @name) @entity
   `,
   imports: `
     (import (qualified_identifier) @source) @import
@@ -437,7 +470,13 @@ const NODE_TYPE_TO_ENTITY: Record<string, EntityType> = {
   struct_declaration: 'struct',
   record_declaration: 'class',
   object_declaration: 'class',
+  delegate_declaration: 'type',
+  type_alias: 'type', // Kotlin
 };
+
+const CSHARP_MEMBER_NODES = new Set([
+  'property_declaration', 'constructor_declaration', 'field_declaration', 'event_field_declaration', 'event_declaration',
+]);
 
 /** Kotlin `class_declaration` also covers `interface` and `enum class`. */
 function kotlinClassType(node: TSNode): EntityType {
@@ -451,7 +490,8 @@ function detectEntityType(node: TSNode, language: string): EntityType {
   const t = node.type;
 
   // C#, Ruby, Kotlin
-  if (language === 'csharp' && t === 'property_declaration') return 'method'; // a member: parented to its type
+  // a C# member that is not a method: still parented to its type
+  if (language === 'csharp' && CSHARP_MEMBER_NODES.has(t)) return 'method';
   if (language === 'kotlin' && t === 'class_declaration') return kotlinClassType(node);
   if (language === 'kotlin' && t === 'property_declaration') return node.parent?.type === 'class_body' ? 'method' : 'const';
   if (language === 'ruby' && t === 'module') return 'module';
@@ -544,6 +584,16 @@ function isExported(entityNode: TSNode, language: string, content: string): bool
     const visibility = entityNode.namedChildren.find((c) => c.type === 'modifiers')
       ?.namedChildren.find((c) => c.type === 'visibility_modifier');
     return !visibility || visibility.text === 'public';
+  }
+
+  // Ruby: not exported after a bare `private` / `protected` in its class body, or as `private def x`
+  if (language === 'ruby' && entityNode.type === 'method') {
+    const hidden = (name: string): boolean => name === 'private' || name === 'protected';
+    const wrapper = entityNode.parent?.type === 'argument_list' ? entityNode.parent.parent : null;
+    if (wrapper?.type === 'call') return !hidden(wrapper.childForFieldName('method')?.text ?? '');
+    for (let sibling = entityNode.previousNamedSibling; sibling; sibling = sibling.previousNamedSibling) {
+      if (sibling.type === 'identifier' && (hidden(sibling.text) || sibling.text === 'public')) return !hidden(sibling.text);
+    }
   }
 
   // Python/PHP/Ruby: no export concept — treat all top-level as exported
@@ -863,13 +913,22 @@ export async function parseFile(
   const queries = queriesForLanguage(language);
   if (!queries) return null;
 
+  if (content.length > MAX_PARSE_CHARS) {
+    noteParseFallback(filePath, `${content.length} chars, over the ${MAX_PARSE_CHARS} limit`);
+    return null;
+  }
   let tree: TSTree | null;
   try {
-    tree = parserEntry.parser.parse(content);
+    const started = Date.now();
+    tree = parserEntry.parser.parse(content, null, { progressCallback: () => Date.now() - started > PARSE_BUDGET_MS });
   } catch {
     return null;
   }
-  if (!tree) return null;
+  if (!tree) {
+    parserEntry.parser.reset();
+    noteParseFallback(filePath, `parse took over ${PARSE_BUDGET_MS} ms`);
+    return null;
+  }
 
   const rootNode = tree.rootNode;
   const lang = parserEntry.lang;

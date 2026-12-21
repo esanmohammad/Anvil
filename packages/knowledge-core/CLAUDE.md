@@ -37,7 +37,9 @@ store, hybrid retrieval, project graph, structural hashing, repo profiling.
   back to regex. C# properties and Kotlin class properties are `method`
   entities with their type as parent; C# namespaces and Ruby modules are
   `module`; a Ruby bare call with no receiver or arguments parses as an
-  identifier, so it is not a call site.
+  identifier, so it is not a call site. A file parses within 1.5 s and 2,000,000
+  chars, else `parseFile` returns null (callers use regex) and
+  `treeSitterFallbackCount()` counts it.
   Entities (with `local` = inside a function body), imports, call sites
   and type references (AST type identifiers, `new X`, capitalised JSX
   tags; Go `pkg.Type` keeps `pkg` as `qualifier`), each with its innermost

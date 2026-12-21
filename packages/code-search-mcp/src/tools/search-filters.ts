@@ -57,6 +57,7 @@ const INDEXED: Record<string, string> = {
   'C#': "language = 'csharp'",
   Ruby: "language = 'ruby'",
   Kotlin: "language = 'kotlin'",
+  'Gradle Kotlin DSL': "(language = 'kotlin' AND filePath LIKE '%.gradle.kts')",
   Shell: "language = 'shell'",
   YAML: "language = 'yaml'",
   HCL: "language = 'hcl'",
