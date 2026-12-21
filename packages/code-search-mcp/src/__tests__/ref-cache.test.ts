@@ -404,7 +404,8 @@ describe('RefCache (git on file:// origins)', () => {
       const slow = slowRig();
       const cache = r.make({ run: slow.run });
       await rejectsWith(acquire(r, 'alpha', 'feature/a/b', false, cache), 'still_fetching', /^fetching feature\/a\/b of acme\/alpha from GitHub \(\d+ s so far\); it continues in the background\. Retry in a minute\.$/);
-      assert.equal(slow.started(), 1);
+      // On a slow runner the steps before the fetch can outlast waitMs: wait for the fetch to start, then release it.
+      await waitUntil(() => slow.started() === 1, 10_000, 'the fetch to start');
       slow.release();
       await waitUntil(() => cache.snapshot().length === 1, 10_000, 'the background fetch');
       assert.equal(cache.snapshot()[0].leases, 0, 'the caller that left holds no lease');

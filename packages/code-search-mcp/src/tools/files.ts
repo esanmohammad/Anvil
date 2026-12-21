@@ -23,6 +23,7 @@ import { metrics } from '../observability/metrics.js';
 import { githubClient, githubCredentials } from '../github/shared.js';
 import { RefError, refCacheFromEnv, type RefLease, type RefStore, type RefTarget } from '../ref-cache.js';
 import { WorkerRefStore } from '../ref-pool.js';
+import { trackedAt, type Tracked } from './tracked-files.js';
 import { BusyError, ConcurrencyGate, GrepError } from '../zoekt/index.js';
 import { toolError, toolText, validateArgs, type InputSchema, type ToolResult } from './validate.js';
 
@@ -402,12 +403,15 @@ async function resolvePath(repo: Repo, input: string): Promise<Target> {
   if (rel === '..' || rel.startsWith('../')) return { error: `"${input}" leaves the repo root.` };
   const segments = rel ? rel.split('/') : [];
   if (segments.some(isDotGit)) return { error: `"${input}" is inside .git, which is never served.` };
+  const tracked = segments.length > 0 ? await trackedAt(repo.path) : null;
   let abs = repo.path;
   let parent = '';
   let isDir = true;
   for (let i = 0; i < segments.length; i++) {
     const here = segments.slice(0, i + 1).join('/');
     abs = join(abs, segments[i]);
+    // Untracked or ignored: not part of the repo, so as good as absent.
+    if (tracked && !isTracked(tracked, here) && !tracked.submodules.has(here)) return { error: await notFound(repo, rel, parent) };
     let st;
     try {
       st = await lstat(abs);
@@ -434,6 +438,9 @@ async function resolvePath(repo: Repo, input: string): Promise<Target> {
   }
   return { kind: isDir ? 'dir' : 'file', abs, rel };
 }
+
+/** True for a file git tracks or a directory that holds one. */
+const isTracked = (t: Tracked, rel: string): boolean => t.files.has(rel) || t.dirs.has(rel);
 
 /** "Not found", pointing at list_tree on the deepest directory of the path that exists. */
 async function notFound(repo: Repo, rel: string, parent: string): Promise<string> {
@@ -628,11 +635,12 @@ const collator = new Intl.Collator('en', { sensitivity: 'base' });
 const childOrder = (a: { name: string; dir: boolean }, b: { name: string; dir: boolean }): number =>
   (a.dir === b.dir ? 0 : a.dir ? -1 : 1) || collator.compare(a.name, b.name) || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
 
-/** The entries of one directory as git has them: no .git, no empty directory or submodule; a symlink is a file. */
-async function children(abs: string, cache: Listings): Promise<Array<{ name: string; dir: boolean }>> {
+/** The entries of one directory as git has them: no .git, no empty directory or submodule, nothing untracked or ignored (when `tracked` is known); a symlink is a file. */
+async function children(abs: string, rel: string, tracked: Tracked | null, cache: Listings): Promise<Array<{ name: string; dir: boolean }>> {
   const kids: Array<{ name: string; dir: boolean }> = [];
   for (const d of await listing(abs, cache)) {
     if (isDotGit(d.name)) continue;
+    if (tracked && !isTracked(tracked, rel ? `${rel}/${d.name}` : d.name)) continue;
     if (d.isDirectory()) {
       if (!(await isGitlinkLike(join(abs, d.name), cache))) kids.push({ name: d.name, dir: true });
     } else if (d.isFile() || d.isSymbolicLink()) {
@@ -659,12 +667,13 @@ async function walkTree(
   const entries: Entry[] = [];
   if (!opts.includeFiles && !opts.includeDirectories) return { entries, truncated: false };
   const cache: Listings = new Map();
+  const tracked = await trackedAt(repoPath);
   const queue = [{ rel, depth: 0 }];
   let chars = 0;
   while (queue.length > 0) {
     checkDeadline(deadline);
     const dir = queue.shift()!;
-    for (const kid of await children(join(repoPath, dir.rel), cache)) {
+    for (const kid of await children(join(repoPath, dir.rel), dir.rel, tracked, cache)) {
       const kidRel = dir.rel ? `${dir.rel}/${kid.name}` : kid.name;
       if (kid.dir && dir.depth + 1 < opts.depth) queue.push({ rel: kidRel, depth: dir.depth + 1 });
       if (kid.dir ? !opts.includeDirectories : !opts.includeFiles) continue;

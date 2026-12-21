@@ -177,6 +177,7 @@ export const metrics = {
   sideQuarantinedRepos: registry.register(new Gauge('code_search_side_quarantined_repos', 'Repos held at their last published side-index state because their changes failed verification, by project (alert on > 0).')),
   vectorIndexGrowthRatio: registry.register(new Gauge('code_search_vector_index_growth_ratio', 'Rows written since the vector index was last trained / rows it was trained on, by project (retrains at CODE_SEARCH_VECTOR_RETRAIN_RATIO).')),
   errors: registry.register(new Counter('code_search_errors_total', 'Errors by kind.')),
+  filesTrackedFallback: registry.register(new Counter('code_search_files_tracked_fallback_total', 'list_tree/read_file calls that listed the working tree because git could not list the tracked files, by reason.')),
 };
 
 /** The search host's gauges (CODE_SEARCH_SEARCH_HOST=1), registered on first

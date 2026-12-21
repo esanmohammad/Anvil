@@ -125,6 +125,8 @@ before(() => {
   git(app, 'commit', '-q', '-m', 'links');
   // What a depth-1 clone holds for a submodule: an empty directory; and a nested repo.
   mkdirSync(join(app, 'vendor', 'sub'));
+  git(app, 'update-index', '--add', '--cacheinfo', `160000,${git(app, 'rev-parse', 'HEAD').trim()},vendor/sub`);
+  git(app, 'commit', '-q', '-m', 'submodule');
   makeRepo(app, 'nested', { 'inner.txt': 'inner\n' });
 
   const orders = makeRepo(src, 'orders', { 'f.txt': 'acme orders\n' });
@@ -430,12 +432,12 @@ describe('file content', () => {
     await fails('read_file', { repo: 'app', path: 'src/a.ts/x' }, /Not found/);
   });
 
-  it('a submodule (empty directory in the clone) and a nested repo are not listed; listing one says what it is', async () => {
+  it('a submodule (a gitlink; an empty directory in the clone) and a nested repo (untracked) are not listed; listing the submodule says what it is, the untracked repo is not found', async () => {
     const top = treeEntries(await ok('list_tree', { repo: 'app', depth: 2, maxEntries: 10000 }));
     assert.ok(top.includes('vendor/') && top.includes('vendor/keep.txt'));
     assert.ok(!top.includes('vendor/sub/') && !top.includes('nested/'), top.join('\n'));
     await fails('list_tree', { repo: 'app', path: 'vendor/sub' }, /submodule or an empty directory/);
-    await fails('list_tree', { repo: 'app', path: 'nested' }, /submodule or an empty directory/);
+    await fails('list_tree', { repo: 'app', path: 'nested' }, /^list_tree: Not found: app\/nested\./);
   });
 });
 
@@ -661,6 +663,8 @@ describe(`properties (seed ${SEED}; rerun with FILES_SEED=${SEED})`, () => {
       const content = randomText(r);
       const file = `p${i}.txt`;
       writeFileSync(join(repo, file), content);
+      git(repo, 'add', file); // only what is committed is served
+      git(repo, 'commit', '-q', '-m', file);
       const longest = Math.max(1, ...content.split('\n').map((l) => Buffer.byteLength(l) + 1));
       const pick = r();
       // A cap that fits every line, or one some lines are longer than (at least 4 bytes: one character).
