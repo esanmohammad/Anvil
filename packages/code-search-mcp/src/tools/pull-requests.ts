@@ -193,7 +193,9 @@ async function commitPullRequests(args: Record<string, unknown>, ctx: ServerCont
 // get_pull_request
 // ---------------------------------------------------------------------------
 
-const PR_QUERY = `query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { number title state isDraft url createdAt mergedAt closedAt author { login } mergedBy { login } baseRefName headRefName headRepository { nameWithOwner } mergeCommit { oid } body additions deletions changedFiles reviewDecision labels(first: 20) { nodes { name } } latestReviews(first: 20) { nodes { author { login } state submittedAt } } comments { totalCount } reviewThreads { totalCount } commits { totalCount } files(first: 100) { totalCount nodes { path additions deletions changeType } } closingIssuesReferences(first: 20) { nodes { number title state url repository { nameWithOwner } labels(first: 10) { nodes { name } } } } } } }`;
+const CLOSING_ISSUES = ' closingIssuesReferences(first: 20) { nodes { number title state url repository { nameWithOwner } labels(first: 10) { nodes { name } } } }';
+const prQuery = (withIssues: boolean): string => `query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { number title state isDraft url createdAt mergedAt closedAt author { login } mergedBy { login } baseRefName headRefName headRepository { nameWithOwner } mergeCommit { oid } body additions deletions changedFiles reviewDecision labels(first: 20) { nodes { name } } latestReviews(first: 20) { nodes { author { login } state submittedAt } } comments { totalCount } reviewThreads { totalCount } commits { totalCount } files(first: 100) { totalCount nodes { path additions deletions changeType } }${withIssues ? CLOSING_ISSUES : ''} } } }`;
+const NO_ISSUES_READ = 'the token lacks issues: read';
 
 export interface Ref { org: string; repo: string; number: number }
 
@@ -302,7 +304,17 @@ async function pullRequest(args: Record<string, unknown>, ctx: ServerContext, si
 
   const all = AbortSignal.any([AbortSignal.timeout(GITHUB_LIMITS.timeoutMs), ...(signal ? [signal] : [])]);
   const client = githubClient();
-  const { data } = await client.queryRepo(id.org, id.repo, PR_QUERY, { owner: id.org, name: id.repo, number }, all);
+  const variables = { owner: id.org, name: id.repo, number };
+  let data: any;
+  let issuesRefused = false;
+  try {
+    ({ data } = await client.queryRepo(id.org, id.repo, prQuery(true), variables, all));
+  } catch (err) {
+    // A refusal inside GraphQL may be the issue nodes only: ask again without them; a refusal of the pull request itself repeats and is the error.
+    if (!(err instanceof GitHubError) || err.code !== 'forbidden' || err.status !== 200) throw err;
+    ({ data } = await client.queryRepo(id.org, id.repo, prQuery(false), variables, all));
+    issuesRefused = true;
+  }
   const pr = data.repository?.pullRequest;
   if (!pr) return toolError(`${tool}: ${where} has no pull request #${number}: the number does not exist, or it is an issue (pull requests and issues share the numbering).`);
 
@@ -326,10 +338,11 @@ async function pullRequest(args: Record<string, unknown>, ctx: ServerContext, si
     `Review: ${pr.reviewDecision ? String(pr.reviewDecision).toLowerCase() : 'no decision'}`,
     ...(pr.latestReviews?.nodes ?? []).map((r: any) => `  - ${loginOf(r.author)} ${String(r.state ?? '?').toLowerCase()} ${date(r.submittedAt)}`),
     `Size: ${n(Number(pr.changedFiles ?? 0))} files, +${n(Number(pr.additions ?? 0))} -${n(Number(pr.deletions ?? 0))} · ${n(Number(pr.commits?.totalCount ?? 0))} commits · ${n(Number(pr.comments?.totalCount ?? 0))} comments · ${n(Number(pr.reviewThreads?.totalCount ?? 0))} review threads`,
-    closing.length === 0 ? 'Closes: none' : 'Closes:',
+    issuesRefused ? `Closes: not read (linked issues could not be read: ${NO_ISSUES_READ})` : closing.length === 0 ? 'Closes: none' : 'Closes:',
     ...closing.map((c) => refLine('issue', ...(String(c.repository?.nameWithOwner).split('/') as [string, string]), c)),
   ];
-  if (refs.length > 0) head.push('Also mentioned in the title or description:', ...(await describeRefs(refs, id, all)));
+  if (refs.length > 0 && issuesRefused) head.push(`Also mentioned in the title or description (not looked up: ${NO_ISSUES_READ}): ${refs.slice(0, PR_LIMITS.maxRefs).map((r) => `${r.org}/${r.repo}#${r.number}`).join(', ')}${refs.length > PR_LIMITS.maxRefs ? `, +${n(refs.length - PR_LIMITS.maxRefs)} more` : ''}`);
+  else if (refs.length > 0) head.push('Also mentioned in the title or description:', ...(await describeRefs(refs, id, all)));
   if (keys.length > 0) head.push(`Ticket keys mentioned (not fetched): ${keys.slice(0, 30).join(', ')}${keys.length > 30 ? `, +${keys.length - 30} more` : ''}`);
 
   const files: any[] = pr.files?.nodes ?? [];

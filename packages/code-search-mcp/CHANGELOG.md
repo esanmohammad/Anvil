@@ -1,5 +1,22 @@
 # Changelog
 
+## 2.1.1 - 2026-12-21
+
+### Fixed
+
+- Installation tokens request read-only `contents`, `metadata`, `pull_requests`
+  and `issues`, limited to what the installation grants (read from
+  `GET /app/installations/{id}` at every token mint, so a permission added
+  or removed on GitHub applies at the next token, within about an hour), so
+  `get_commit_pull_requests` and `get_pull_request` work. A refused token
+  request (HTTP 422) re-reads the grants and retries with what is granted,
+  at worst `contents` and `metadata`. An installation logs which optional
+  permissions it lacks, once per change.
+- `get_pull_request` without `issues: read` still returns the pull request;
+  the closing-issues and references sections become one line each saying the
+  token lacks `issues: read`. Without `pull_requests: read` both tools explain
+  the missing permission.
+
 ## 2.1.0 - 2026-12-21
 
 Depends on `@esankhan3/anvil-knowledge-core` 1.0.2.

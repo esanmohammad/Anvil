@@ -27,6 +27,8 @@ const env = (extra: Record<string, string> = {}): NodeJS.ProcessEnv => ({
   GITHUB_APP_PRIVATE_KEY_FILE: keyFile,
   ...extra,
 });
+const FULL = { permissions: { contents: 'read', metadata: 'read', pull_requests: 'read', issues: 'read' } };
+const posts = (): number => fake.calls.filter((c) => c.method === 'POST').length;
 const make = (e = env()) => credentialsFromEnv(e, { now, log: (l) => logs.push(l) });
 
 before(async () => {
@@ -45,6 +47,8 @@ beforeEach(() => {
   fake.calls.length = 0;
   fake.jwts.length = 0;
   fake.mintBodies.length = 0;
+  fake.grants = new Map();
+  fake.tokenPermissions = new Map();
   fake.tokens.length = 0;
   fake.installations = new Map([['acme', 111]]);
   fake.intercept = undefined;
@@ -66,28 +70,136 @@ describe('App mode', () => {
     }
   });
 
-  it('looks the org up, mints with contents and metadata read, and the second call makes no request', async () => {
+  it('looks the org up, reads what the installation grants, mints with contents, metadata, pull_requests and issues read, and the second call makes no request', async () => {
     const creds = make();
     const first = await creds.tokenFor('acme');
     assert.equal(first?.fallback, false);
     assert.match(first!.token, /^ghs_/);
-    assert.deepEqual(fake.calls.map((c) => `${c.method} ${c.url}`), ['GET /orgs/acme/installation', 'POST /app/installations/111/access_tokens']);
-    assert.deepEqual(fake.mintBodies, [{ permissions: { contents: 'read', metadata: 'read' } }]);
+    assert.deepEqual(fake.calls.map((c) => `${c.method} ${c.url}`), ['GET /orgs/acme/installation', 'GET /app/installations/111', 'POST /app/installations/111/access_tokens']);
+    assert.deepEqual(fake.mintBodies, [FULL]);
     for (const c of fake.calls) {
       assert.equal(c.headers.accept, 'application/vnd.github+json');
       assert.equal(c.headers['x-github-api-version'], '2022-11-28');
     }
     const second = await creds.tokenFor('acme');
     assert.equal(second?.token, first?.token);
-    assert.equal(fake.calls.length, 2);
+    assert.equal(fake.calls.length, 3);
+    assert.deepEqual(logs.length, 1);
     assert.match(logs[0], /^\[github\] minted an installation token for acme \(expires \d\d:\d\d UTC\)$/);
   });
 
   it('an org with no installation gets the default installation token, flagged fallback', async () => {
     const t = await make().tokenFor('Other');
     assert.equal(t?.fallback, true);
-    assert.deepEqual(fake.calls.map((c) => `${c.method} ${c.url}`), ['GET /orgs/Other/installation', 'POST /app/installations/999/access_tokens']);
+    assert.deepEqual(fake.calls.map((c) => `${c.method} ${c.url}`), ['GET /orgs/Other/installation', 'GET /app/installations/999', 'POST /app/installations/999/access_tokens']);
     assert.match(logs[0], /Other has no installation of the App: using the default installation's token/);
+  });
+
+  describe('permissions of the installation', () => {
+    const body = (...extra: string[]) => ({ permissions: { contents: 'read', metadata: 'read', ...Object.fromEntries(extra.map((k) => [k, 'read'])) } });
+    const noted = (): string[] => logs.filter((l) => l.includes('does not grant'));
+    const lookups = (): number => fake.calls.filter((c) => c.method === 'GET' && /^\/app\/installations\/\d+$/.test(c.url)).length;
+
+    it('all granted: asks for all four at read, even where the installation grants write; nothing is logged about permissions', async () => {
+      fake.grants.set(111, { contents: 'write', metadata: 'read', pull_requests: 'write', issues: 'read', checks: 'write' });
+      await make().tokenFor('acme');
+      assert.deepEqual(fake.mintBodies, [FULL]);
+      assert.deepEqual(noted(), []);
+    });
+
+    it('no issues: asks for contents, metadata and pull_requests, and logs the missing one once', async () => {
+      fake.grants.set(111, { contents: 'read', metadata: 'read', pull_requests: 'read' });
+      const creds = make();
+      await creds.tokenFor('acme');
+      assert.deepEqual(fake.mintBodies, [body('pull_requests')]);
+      assert.deepEqual(noted(), ['[github] acme: the App installation does not grant issues; get_commit_pull_requests and get_pull_request will be refused or incomplete there']);
+      creds.invalidate('acme');
+      await creds.tokenFor('acme');
+      assert.equal(noted().length, 1);
+    });
+
+    it('neither pull_requests nor issues: asks for contents and metadata only, and logs both', async () => {
+      fake.grants.set(111, { contents: 'read', metadata: 'read' });
+      await make().tokenFor('acme');
+      assert.deepEqual(fake.mintBodies, [body()]);
+      assert.deepEqual(noted(), ['[github] acme: the App installation does not grant pull_requests, issues; get_commit_pull_requests and get_pull_request will be refused or incomplete there']);
+    });
+
+    it('the grants are read at every mint, so a permission added later applies at the next token', async () => {
+      fake.grants.set(111, { contents: 'read', metadata: 'read', pull_requests: 'read' });
+      fake.installations.set('Twin', 111);
+      fake.installations.set('Two', 222);
+      const creds = make();
+      await creds.tokenFor('acme');
+      creds.invalidate('acme');
+      await creds.tokenFor('acme');
+      await creds.tokenFor('Twin');
+      assert.equal(lookups(), 3);
+      assert.equal(posts(), 3);
+      await creds.tokenFor('Two');
+      assert.equal(lookups(), 4);
+      assert.deepEqual(fake.mintBodies.slice(0, 3), [body('pull_requests'), body('pull_requests'), body('pull_requests')]);
+      assert.deepEqual(fake.mintBodies[3], FULL);
+      fake.grants.set(111, { contents: 'read', metadata: 'read', pull_requests: 'write', issues: 'read' });
+      creds.invalidate('acme');
+      fake.mintBodies.length = 0;
+      await creds.tokenFor('acme');
+      assert.deepEqual(fake.mintBodies, [FULL]);
+    });
+
+    it('a 422 safety net: the installation lost issues between the read and the token request; it is read again and the intersection is requested', async () => {
+      const creds = make();
+      await creds.tokenFor('acme');
+      creds.invalidate('acme');
+      fake.mintBodies.length = 0;
+      fake.grants.set(111, { contents: 'read', metadata: 'read', pull_requests: 'read' });
+      let stale = 1;
+      fake.intercept = (c) => (c.method === 'GET' && c.url === '/app/installations/111' && stale-- > 0
+        ? { status: 200, body: { id: 111, permissions: { contents: 'read', metadata: 'read', pull_requests: 'read', issues: 'read' } } } : undefined);
+      const t = await creds.tokenFor('acme');
+      assert.match(t!.token, /^ghs_/);
+      assert.deepEqual(fake.mintBodies, [FULL, body('pull_requests')]);
+      assert.equal(lookups(), 3);
+      assert.equal(noted().length, 1);
+      creds.invalidate('acme');
+      fake.mintBodies.length = 0;
+      await creds.tokenFor('acme');
+      assert.deepEqual(fake.mintBodies, [body('pull_requests')]);
+      assert.equal(noted().length, 1, 'the same missing set is not logged again');
+    });
+
+    it('a 422 that the re-read does not explain falls back to contents and metadata', async () => {
+      let n = 0;
+      fake.intercept = (c) => (c.method === 'POST' && c.url.endsWith('/access_tokens') && ++n <= 1 ? { status: 422, body: { message: 'The permissions requested are not granted to this installation.' } } : undefined);
+      const t = await make().tokenFor('acme');
+      assert.match(t!.token, /^ghs_/);
+      assert.deepEqual(fake.mintBodies, [body()]);
+      assert.equal(noted().length, 1);
+    });
+
+    it('an installation that cannot be read is tried with everything, and the 422 net applies', async () => {
+      fake.grants.set(111, { contents: 'read', metadata: 'read', issues: 'read' });
+      fake.intercept = (c) => (c.method === 'GET' && /^\/app\/installations\/\d+$/.test(c.url) ? { status: 500, body: { message: 'boom' } } : undefined);
+      const t = await make().tokenFor('acme');
+      assert.match(t!.token, /^ghs_/);
+      assert.deepEqual(fake.mintBodies, [FULL, body()]);
+    });
+
+    it('an installation without contents or metadata keeps the failure of the token request', async () => {
+      fake.grants.set(111, { metadata: 'read' });
+      await assert.rejects(make().tokenFor('acme'), (e: Error) => e instanceof GitHubCredentialError && /access_tokens -> HTTP 422: The permissions requested are not granted to this installation\.$/.test(e.message));
+    });
+
+    it('a 422 with another message, and a non-422 failure, are errors without a retry', async () => {
+      fake.intercept = (c) => (c.method === 'POST' ? { status: 422, body: { message: 'Validation Failed' } } : undefined);
+      await assert.rejects(make().tokenFor('acme'), /HTTP 422: Validation Failed$/);
+      assert.equal(posts(), 1);
+      fake.calls.length = 0;
+      fake.intercept = (c) => (c.method === 'POST' ? { status: 403, body: { message: 'Resource not accessible by integration' } } : undefined);
+      await assert.rejects(make().tokenFor('acme'), /HTTP 403: Resource not accessible by integration$/);
+      assert.equal(posts(), 1);
+      assert.deepEqual(noted(), []);
+    });
   });
 
   it('a lookup that answers 500 throws, and nothing is minted', async () => {
@@ -124,7 +236,8 @@ describe('App mode', () => {
     const creds = make();
     const all = await Promise.all(Array.from({ length: 10 }, () => creds.tokenFor('acme')));
     assert.equal(new Set(all.map((t) => t?.token)).size, 1);
-    assert.equal(fake.count('/app/installations'), 1);
+    assert.equal(posts(), 1);
+    assert.equal(fake.count('/app/installations/111'), 2, 'one read of the installation, one token request');
     assert.equal(fake.count('/orgs/'), 1);
   });
 
@@ -137,7 +250,7 @@ describe('App mode', () => {
     ac.abort(new Error('gone'));
     await assert.rejects(aborted, /gone/);
     assert.match((await other)!.token, /^ghs_/);
-    assert.equal(fake.count('/app/installations'), 1);
+    assert.equal(posts(), 1);
   });
 
   it('an unreadable key file names the path; neither key nor token content is in the error or the logs', async () => {

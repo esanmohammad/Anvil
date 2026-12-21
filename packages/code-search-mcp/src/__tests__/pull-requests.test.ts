@@ -8,7 +8,7 @@
 import { describe, it, before, after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, rmSync } from 'node:fs';
+import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { setGitHubClient } from '../github/shared.js';
@@ -96,6 +96,11 @@ beforeEach(() => {
   Object.assign(GITHUB_LIMITS, GITHUB_DEFAULTS, { retry5xxOnceAfterMs: 0 });
   clearRepoIdentityCache();
   fake.calls.length = 0;
+  fake.mintBodies.length = 0;
+  fake.tokens.length = 0;
+  fake.grants = new Map();
+  fake.tokenPermissions = new Map();
+  fake.installations = new Map();
   fake.acceptedTokens = new Set(['ghp_static', 'ghp_other']);
   fake.intercept = undefined;
   fake.delayMs = 0;
@@ -550,6 +555,45 @@ describe('get_pull_request', () => {
     await fails('get_pull_request', { repo: 'alpha', number: 1 }, 'get_pull_request: GitHub refused access to pull requests of acme/alpha: the GitHub App needs the "Pull requests: read" permission (or the token lacks repo read).');
     fake.intercept = () => ({ status: 200, body: { data: { repository: { pullRequest: null } }, errors: [{ type: 'FORBIDDEN', path: ['repository', 'pullRequest'], message: 'Resource not accessible by integration' }] } });
     await fails('get_pull_request', { repo: 'alpha', number: 1 }, /^get_pull_request: GitHub refused access to pull requests of acme\/alpha: the GitHub App needs the "Pull requests: read" permission/);
+  });
+
+  describe('App installation without some permissions', () => {
+    const REFUSED = (tool: string): string => `${tool}: GitHub refused access to pull requests of acme/alpha: the GitHub App needs the "Pull requests: read" permission (or the token lacks repo read).`;
+    const useApp = (grants: Record<string, string>): void => {
+      const keyFile = join(dir, 'app.pem');
+      writeFileSync(keyFile, fake.privateKeyPem);
+      fake.installations = new Map([['acme', 111]]);
+      fake.grants = new Map([[111, grants]]);
+      useClient(credentialsFromEnv({ GITHUB_API_URL: fake.url, GITHUB_APP_ID: '12345', GITHUB_APP_INSTALLATION_ID: '999', GITHUB_APP_PRIVATE_KEY_FILE: keyFile }, { log: () => {} }));
+    };
+    const perms = (b: unknown): string[] => Object.keys((b as any).permissions);
+
+    it('without pull_requests (the narrow token) both tools answer the permission error', async () => {
+      useApp({ contents: 'read', metadata: 'read' });
+      await fails('get_pull_request', { repo: 'alpha', number: 12 }, REFUSED('get_pull_request'));
+      await fails('get_commit_pull_requests', { repo: 'alpha', commits: [c(0)] }, REFUSED('get_commit_pull_requests'));
+      assert.deepEqual(fake.mintBodies.map(perms), [['contents', 'metadata']]);
+    });
+
+    it('without issues, the pull request is still returned and the issue sections are one line each', async () => {
+      useApp({ contents: 'read', metadata: 'read', pull_requests: 'write' });
+      const out = await prOf(12);
+      assert.match(out, /^# acme\/alpha#12 · /);
+      assert.match(out, /^Closes: not read \(linked issues could not be read: the token lacks issues: read\)$/m);
+      assert.ok(!out.includes('Widgets are slow'));
+      assert.match(out, /^Also mentioned in the title or description \(not looked up: the token lacks issues: read\): acme\/alpha#5, acme\/alpha#7, acme\/alpha#8$/m);
+      assert.match(out, /^Ticket keys mentioned \(not fetched\): PROJ-42/m);
+      assert.match(out, /^Changed files \(3\):/m);
+      assert.equal(graphCalls().length, 2, 'the query with issues, then without');
+      assert.deepEqual(fake.mintBodies.map(perms), [['contents', 'metadata', 'pull_requests']]);
+      assert.match(await commitsOf({ commits: [c(0)] }), /^# acme\/alpha · pull requests of 1 commit/);
+    });
+
+    it('with all permissions the pull request has its issues, without a second query for them', async () => {
+      useApp({ contents: 'read', metadata: 'read', pull_requests: 'read', issues: 'read' });
+      assert.match(await prOf(12), /Widgets are slow/);
+      assert.equal(graphCalls().length, 2, 'the pull request, then its references');
+    });
   });
 
   it('a repo of another org is read with that org\'s token', async () => {
