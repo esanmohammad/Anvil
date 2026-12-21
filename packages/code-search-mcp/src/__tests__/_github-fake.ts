@@ -133,6 +133,10 @@ export interface FakeGitHub {
   jwts: Array<{ header: any; payload: any; valid: boolean }>;
   /** Bodies of every access_tokens request. */
   mintBodies: unknown[];
+  /** Permissions each installation id grants (GET /app/installations/{id}); one not listed grants contents, metadata, pull_requests and issues at read. A token request for a permission it does not grant answers 422. */
+  grants: Map<number, Record<string, string>>;
+  /** Permissions of each minted token: GraphQL without pull_requests answers 403, and a query for issues without issues answers a FORBIDDEN error. */
+  tokenPermissions: Map<string, Record<string, string>>;
   /** Minted tokens, in order; only the last one is valid after revokeAll(). */
   tokens: string[];
   /** Static tokens that are accepted besides the minted ones. */
@@ -201,6 +205,8 @@ export async function startFakeGitHub(): Promise<FakeGitHub> {
     publicKey,
     jwts: [],
     mintBodies: [],
+    grants: new Map(),
+    tokenPermissions: new Map(),
     tokens: [],
     acceptedTokens: new Set(),
     tokenTtlMs: 3_600_000,
@@ -214,6 +220,7 @@ export async function startFakeGitHub(): Promise<FakeGitHub> {
     close: () => new Promise((resolve) => { server.closeAllConnections(); server.close(() => resolve()); }),
   };
 
+  const grantsOf = (id: number): Record<string, string> => fake.grants.get(id) ?? { contents: 'read', metadata: 'read', pull_requests: 'read', issues: 'read' };
   const checkJwt = (auth: string | undefined): boolean => {
     const m = /^Bearer ([\w-]+)\.([\w-]+)\.([\w-]+)$/.exec(auth ?? '');
     if (!m) return false;
@@ -232,11 +239,21 @@ export async function startFakeGitHub(): Promise<FakeGitHub> {
       const id = fake.installations.get(seg[1]);
       return id === undefined ? json(404, { message: 'Not Found' }) : json(200, { id });
     }
+    if (seg[0] === 'app' && seg[1] === 'installations' && seg.length === 3 && call.method === 'GET') {
+      if (!checkJwt(auth)) return json(401, { message: 'A JSON web token could not be decoded' });
+      return json(200, { id: Number(seg[2]), permissions: grantsOf(Number(seg[2])) });
+    }
     if (seg[0] === 'app' && seg[1] === 'installations' && seg[3] === 'access_tokens' && call.method === 'POST') {
       if (!checkJwt(auth)) return json(401, { message: 'A JSON web token could not be decoded' });
-      fake.mintBodies.push(JSON.parse(call.body || '{}'));
+      const permissions: Record<string, string> = JSON.parse(call.body || '{}').permissions ?? {};
+      fake.mintBodies.push({ permissions });
+      const have = grantsOf(Number(seg[2]));
+      if (Object.keys(permissions).some((k) => !have[k] || (permissions[k] === 'write' && have[k] !== 'write'))) {
+        return json(422, { message: 'The permissions requested are not granted to this installation.', documentation_url: 'https://docs.github.com/rest/apps/apps#create-an-installation-access-token-for-an-app' });
+      }
       const token = `ghs_fake${fake.tokens.length + 1}_${sha(fake.tokens.length).slice(0, 12)}`;
       fake.tokens.push(token);
+      fake.tokenPermissions.set(token, permissions);
       return json(201, { token, expires_at: new Date(fake.now() + fake.tokenTtlMs).toISOString() });
     }
 
@@ -245,7 +262,14 @@ export async function startFakeGitHub(): Promise<FakeGitHub> {
     const good = token !== undefined && (fake.acceptedTokens.has(token) || (fake.tokens.length > 0 && token === fake.tokens[fake.tokens.length - 1]));
     if (!good) return json(401, { message: 'Bad credentials' });
 
-    if (seg[0] === 'graphql' && call.method === 'POST') return graphql(call);
+    if (seg[0] === 'graphql' && call.method === 'POST') {
+      const have = fake.tokenPermissions.get(token);
+      if (have && !have.pull_requests) return json(403, { message: 'Resource not accessible by integration' });
+      if (have && !have.issues && /closingIssuesReferences|issueOrPullRequest/.test(call.body)) {
+        return json(200, { data: null, errors: [{ type: 'FORBIDDEN', path: ['repository'], message: 'Resource not accessible by integration' }] });
+      }
+      return graphql(call);
+    }
     if (seg[0] === 'repos' && (seg[3] === 'commits' || (seg[3] === 'git' && seg[4] === 'blobs'))) {
       const repo = fake.repos.get(`${seg[1]}/${seg[2]}`);
       if (!repo) return json(404, { message: 'Not Found' });
@@ -476,7 +500,7 @@ export async function startFakeGitHub(): Promise<FakeGitHub> {
         latestReviews: { nodes: (p.reviews ?? []).slice(0, 20).map((r) => ({ author: { login: r.author }, state: r.state, submittedAt: r.submittedAt })) },
         comments: { totalCount: p.comments ?? 0 }, reviewThreads: { totalCount: p.reviewThreads ?? 0 }, commits: { totalCount: p.commits ?? 1 },
         files: { totalCount: p.filesTotal ?? files.length, nodes: files.slice(0, 100) },
-        closingIssuesReferences: { nodes: (p.closing ?? []).slice(0, 20).map((c) => ({ number: c.number, title: c.title, state: c.state, url: `https://github.com/${c.repo}/issues/${c.number}`, repository: { nameWithOwner: c.repo }, labels: labelNodes(c.labels, 10) })) },
+        ...(query.includes('closingIssuesReferences') ? { closingIssuesReferences: { nodes: (p.closing ?? []).slice(0, 20).map((c) => ({ number: c.number, title: c.title, state: c.state, url: `https://github.com/${c.repo}/issues/${c.number}`, repository: { nameWithOwner: c.repo }, labels: labelNodes(c.labels, 10) })) } } : {}),
       } } } };
     }
     // Commits: c0, c1, ... by the expression in $s0, $s1, ...

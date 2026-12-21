@@ -28,6 +28,9 @@ export interface CredentialOptions {
   log?: (line: string) => void;
 }
 
+/** Read-only permissions asked for besides contents and metadata, when the installation grants them (at read or write level). */
+const OPTIONAL_PERMISSIONS = ['pull_requests', 'issues'] as const;
+
 interface Minted { token: string; expiresAt: number; fallback: boolean }
 
 const b64url = (s: string): string => Buffer.from(s).toString('base64url');
@@ -75,6 +78,9 @@ export function credentialsFromEnv(env: NodeJS.ProcessEnv = process.env, opts: C
     `GitHub App settings incomplete: GITHUB_APP_ID needs GITHUB_APP_INSTALLATION_ID and a readable GITHUB_APP_PRIVATE_KEY_FILE (${keyFile ?? 'not set'})`);
   const cache = new Map<string, Minted>();
   const inflight = new Map<string, Promise<Minted>>();
+  /** The optional permissions each installation granted at its last mint (used when the next read fails). */
+  const granted = new Map<string, string[]>();
+  const missingNoted = new Set<string>();
 
   async function appJwt(): Promise<string> {
     if (!defaultInstallation || !keyFile) throw incomplete();
@@ -113,11 +119,28 @@ export function credentialsFromEnv(env: NodeJS.ProcessEnv = process.env, opts: C
     else {
       throw new GitHubCredentialError(`GET /orgs/${org}/installation -> HTTP ${lookup.res.status}: ${scrub(String(lookup.body?.message ?? 'no installation id in the response'))}`);
     }
-    const created = await call(`/app/installations/${installation}/access_tokens`, {
+    /** The optional permissions the installation grants; undefined when it cannot be read. */
+    const readGrants = async (): Promise<string[] | undefined> => {
+      const r = await call(`/app/installations/${installation}`, { headers });
+      const p = r.body?.permissions;
+      if (!r.res.ok || !p || typeof p !== 'object') return undefined;
+      return OPTIONAL_PERMISSIONS.filter((k) => p[k] === 'read' || p[k] === 'write');
+    };
+    const request = (optional: string[]) => call(`/app/installations/${installation}/access_tokens`, {
       method: 'POST',
       headers,
-      body: JSON.stringify({ permissions: { contents: 'read', metadata: 'read' } }),
+      body: JSON.stringify({ permissions: { contents: 'read', metadata: 'read', ...Object.fromEntries(optional.map((k) => [k, 'read'])) } }),
     });
+    const notGranted = (r: { res: Response; body: any }): boolean => r.res.status === 422 && /not granted/i.test(String(r.body?.message ?? ''));
+    // Read at every mint (about hourly per org), so a permission added or removed on GitHub applies at the next token.
+    let used = await readGrants() ?? granted.get(installation) ?? [...OPTIONAL_PERMISSIONS];
+    let created = await request(used);
+    if (notGranted(created) && used.length > 0) {
+      // The installation changed or could not be read: read it again once, then fall back to contents and metadata.
+      const fresh = await readGrants();
+      if (fresh && fresh.join() !== used.join()) { used = fresh; created = await request(used); }
+      if (notGranted(created) && used.length > 0) { used = []; created = await request(used); }
+    }
     if (created.res.status !== 201 || typeof created.body?.token !== 'string') {
       throw new GitHubCredentialError(`POST /app/installations/${installation}/access_tokens -> HTTP ${created.res.status}: ${scrub(String(created.body?.message ?? 'no token in the response'))}`);
     }
@@ -126,6 +149,13 @@ export function credentialsFromEnv(env: NodeJS.ProcessEnv = process.env, opts: C
     log(fallback
       ? `[github] ${org} has no installation of the App: using the default installation's token (expires ${hhmm(expiresAt)} UTC)`
       : `[github] minted an installation token for ${org} (expires ${hhmm(expiresAt)} UTC)`);
+    granted.set(installation, used);
+    const missing = OPTIONAL_PERMISSIONS.filter((k) => !used.includes(k));
+    const note = `${installation}:${missing.join()}`;
+    if (missing.length > 0 && !missingNoted.has(note)) {
+      missingNoted.add(note);
+      log(`[github] ${org}: the App installation does not grant ${missing.join(', ')}; get_commit_pull_requests and get_pull_request will be refused or incomplete there`);
+    }
     return { token: created.body.token, expiresAt, fallback };
   }
 
