@@ -2,6 +2,13 @@
 
 ## 2.0.1 - 2026-12-21
 
+Depends on `@esankhan3/anvil-knowledge-core` 1.0.2.
+
+### Added
+
+- The search tools' `languages` filter accepts C#, Ruby and Kotlin (and
+  `Gradle Kotlin DSL`), which knowledge-core 1.0.2 now indexes.
+
 ### Fixed
 
 - `list_tree` and `read_file` show only the files git tracks at the commit

@@ -24,7 +24,7 @@
   },
   "dependencies": {
     "@esankhan3/anvil-agent-core": "^0.5.4",
-    "@esankhan3/anvil-knowledge-core": "^1.0.0",
+    "@esankhan3/anvil-knowledge-core": "^1.0.2",
     "@grpc/grpc-js": "1.14.7",
     "@modelcontextprotocol/node": "^2.0.0",
     "@modelcontextprotocol/server": "^2.0.0"
