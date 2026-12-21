@@ -133,6 +133,7 @@ describe('tools/list snapshot', () => {
     }
     // list_commits is listed, and the three tools that take a ref describe it alike.
     assert.ok(on.some((t) => t.name === 'list_commits'), 'list_commits is listed');
+    for (const name of ['get_line_history', 'get_commit_pull_requests', 'get_pull_request']) assert.ok(on.some((t) => t.name === name), `${name} is listed`);
     const refText = (name: string) => (on.find((t) => t.name === name)!.inputSchema.properties.ref as { description: string }).description;
     for (const name of ['read_file', 'list_tree']) assert.match(refText(name), /^Branch, tag or commit \(full SHA or at least 7 characters\)\. Default: the default branch, as indexed/);
     assert.equal(refText('grep_code'), `${refText('read_file')} Needs repos.`);
@@ -147,7 +148,7 @@ describe('tools/list snapshot', () => {
     assert.match(off.called?.content?.[0]?.text, /Unknown tool: read_file/);
     const on = await serverRpc({ ...env('1'), CODE_SEARCH_SOURCES_DIR: join(repo, '..') }, call);
     assert.notEqual(on.called?.isError, true, JSON.stringify(on.called));
-    assert.match(on.called?.content?.[0]?.text, /^# app\/a\.txt\n.*\n\n1\thello$/);
+    assert.match(on.called?.content?.[0]?.text, /^# app\/a\.txt\n.*\nCommit: [0-9a-f]{40} · \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ\n\n1\thello$/);
     const noRoot = await serverRpc(env('1'), call);
     assert.match(noRoot.called?.content?.[0]?.text, /sources not available yet/);
   });

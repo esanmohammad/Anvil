@@ -16,6 +16,9 @@ export const GITHUB_LIMITS = {
   tokenRefreshBeforeMs: 600_000,
   /** Wait before the one retry after a 5xx or a network error. */
   retry5xxOnceAfterMs: 500,
+  /** Commit file lists, file versions and file ids kept per process (immutable: no time limit), by count and by bytes. */
+  immutableCacheMax: 5_000,
+  immutableCacheBytes: 64 * 1024 * 1024,
 };
 
 const SECRETS = [

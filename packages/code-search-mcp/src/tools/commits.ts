@@ -99,7 +99,7 @@ const oneLine = (s: string, max: number): string => Array.from(s.replace(/[\x00-
 const firstLine = (message: string): string => oneLine(message.split('\n')[0], 200);
 const hhmm = (d: Date): string => d.toISOString().slice(11, 16);
 
-function errorText(err: GitHubError, tool: string): string {
+export function errorText(err: GitHubError, tool: string): string {
   const where = `${err.org}/${err.repo}`;
   switch (err.code) {
     case 'not_found':
