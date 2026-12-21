@@ -135,6 +135,14 @@ describe('buildSearchFilter', () => {
     assert.equal(where('yml'), "(language = 'yaml')");
   });
 
+  it('C#, Ruby and Kotlin are indexed, by every alias', () => {
+    const where = (v: string) => ok(buildSearchFilter([v])).where;
+    for (const v of ['C#', 'cs', 'csharp']) assert.equal(where(v), "(language = 'csharp')", v);
+    for (const v of ['Ruby', 'rb', 'rake']) assert.equal(where(v), "(language = 'ruby')", v);
+    for (const v of ['Kotlin', 'kt']) assert.equal(where(v), "(language = 'kotlin')", v);
+    for (const v of ['Gradle Kotlin DSL', 'gradle_kotlin_dsl']) assert.equal(where(v), "((language = 'kotlin' AND filePath LIKE '%.gradle.kts'))", v);
+  });
+
   it('ORs languages, ANDs paths, and labels both', () => {
     const f = ok(buildSearchFilter(['Go', 'tsx'], ['internal/', '**/*.ts']));
     assert.match(f.where!, /^\(language = 'go' OR \(language = 'typescript' AND filePath LIKE '%\.tsx'\)\) AND \(regexp_like\(filePath, '\(\?i\)\(\?:/);
@@ -163,18 +171,18 @@ describe('buildSearchFilter', () => {
 
   it('known but not indexed: the empty message, with grep_code named only when the file tools are on', () => {
     delete process.env.CODE_SEARCH_FILE_TOOLS;
-    const f = buildSearchFilter(['Ruby', 'Perl'], undefined, 'zz');
+    const f = buildSearchFilter(['Lua', 'Perl'], undefined, 'zz');
     assert.ok('empty' in f);
-    assert.equal(f.empty, 'No results for "zz": the search index holds no Ruby, Perl files (it holds Go, TypeScript, TSX, JavaScript, Python, PHP, Java, Rust, Shell, YAML, HCL, TOML, Dockerfile, Makefile, Groovy).');
+    assert.equal(f.empty, 'No results for "zz": the search index holds no Lua, Perl files (it holds Go, TypeScript, TSX, JavaScript, Python, PHP, Java, Rust, C#, Ruby, Kotlin, Gradle Kotlin DSL, Shell, YAML, HCL, TOML, Dockerfile, Makefile, Groovy).');
     process.env.CODE_SEARCH_FILE_TOOLS = '1';
     try {
-      assert.match((buildSearchFilter(['Ruby'], undefined, 'zz') as { empty: string }).empty, / grep_code searches files of every language\.$/);
+      assert.match((buildSearchFilter(['Perl'], undefined, 'zz') as { empty: string }).empty, / grep_code searches files of every language\.$/);
     } finally { delete process.env.CODE_SEARCH_FILE_TOOLS; }
   });
 
   it('known, some not indexed: a note naming both', () => {
-    const f = ok(buildSearchFilter(['Go', 'Ruby']));
-    assert.deepEqual(f.notes, ['Note: Ruby files are not in the search index; searched Go.']);
+    const f = ok(buildSearchFilter(['Go', 'Perl']));
+    assert.deepEqual(f.notes, ['Note: Perl files are not in the search index; searched Go.']);
   });
 
   it('path globs: quote doubling, control characters, root, escapes', () => {
@@ -210,7 +218,7 @@ describe('search tools: languages and paths on a fixture index', () => {
   it('the vector modes take the same filter errors and messages (they need no embedder for those)', async () => {
     for (const tool of ['search_code', 'search_semantic']) {
       assert.match(text(await handleSearchTool(tool, { query: 'zz', languages: 'Gooo' }, ctx())), new RegExp(`^${tool}: Unknown language`));
-      assert.match(text(await handleSearchTool(tool, { query: 'zz', languages: 'Ruby' }, ctx())), /^No results for "zz": the search index holds no Ruby files/);
+      assert.match(text(await handleSearchTool(tool, { query: 'zz', languages: 'Perl' }, ctx())), /^No results for "zz": the search index holds no Perl files/);
     }
   });
 
@@ -270,22 +278,22 @@ describe('search tools: languages and paths on a fixture index', () => {
   });
 
   it('known but not indexed language: the empty message, not an error', async () => {
-    const r = await handleSearchTool('search_exact', { query: 'zzmarker', languages: 'Ruby' }, ctx());
+    const r = await handleSearchTool('search_exact', { query: 'zzmarker', languages: 'Perl' }, ctx());
     assert.notEqual(r!.isError, true);
-    assert.match(text(r), /^No results for "zzmarker": the search index holds no Ruby files \(it holds Go, /);
+    assert.match(text(r), /^No results for "zzmarker": the search index holds no Perl files \(it holds Go, /);
   });
 
   it('notes: after the header, and after "No results found"', async () => {
-    const t = text(await handleSearchTool('search_exact', { query: 'zzmarker', languages: ['go', 'Gooo', 'Ruby'], paths: 'svc/' }, ctx()));
+    const t = text(await handleSearchTool('search_exact', { query: 'zzmarker', languages: ['go', 'Gooo', 'Perl'], paths: 'svc/' }, ctx()));
     const lines = t.split('\n');
     assert.match(lines[0], /^Found 1 results for "zzmarker" \(\d+ tokens\):$/);
     assert.match(lines[1], /^Note: Unknown language: "Gooo".*: ignored; searched Go\.$/);
-    assert.equal(lines[2], 'Note: Ruby files are not in the search index; searched Go.');
+    assert.equal(lines[2], 'Note: Perl files are not in the search index; searched Go.');
     assert.equal(lines[3], '');
     assert.match(lines[4], /^### 1\. app\/svc\/main\.go:1 /);
 
-    const none = text(await handleSearchTool('search_exact', { query: 'zzmarker', languages: ['go', 'Ruby'], paths: ['nothing-here/', 'x/*.y'] }, ctx()));
-    assert.equal(none, 'No results found for "zzmarker" (filters: languages: Go, Ruby; paths: "nothing-here/", "x/*.y")\nNote: Ruby files are not in the search index; searched Go.');
+    const none = text(await handleSearchTool('search_exact', { query: 'zzmarker', languages: ['go', 'Perl'], paths: ['nothing-here/', 'x/*.y'] }, ctx()));
+    assert.equal(none, 'No results found for "zzmarker" (filters: languages: Go, Perl; paths: "nothing-here/", "x/*.y")\nNote: Perl files are not in the search index; searched Go.');
   });
 
   it('an unfiltered call with no match keeps the old text', async () => {

@@ -68,7 +68,8 @@ console.log(result.totalTokens);
 2. *Walk and chunk.* Only changed files (by git diff) are re-chunked, in a
    worker pool of `CODE_SEARCH_INDEX_CONCURRENCY` repos (default: cores,
    capped by memory). tree-sitter (WASM) parses TypeScript, TSX, JavaScript,
-   Python, Go, Rust, Java and PHP into function, class and method chunks;
+   Python, Go, Rust, Java, PHP, C#, Ruby and Kotlin into function, class and
+   method chunks;
    other indexable files fall back to regex boundaries or whole-file chunks.
    Each chunk carries a context prefix (file path, module, imports).
 3. *Graphs and signals.* A per-repo AST graph (calls, imports, type

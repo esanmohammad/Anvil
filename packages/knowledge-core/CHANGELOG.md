@@ -1,5 +1,35 @@
 # Changelog
 
+## 1.0.2 - 2026-12-21
+
+### Added
+
+- C# (`.cs`), Ruby (`.rb`, `.rake`) and Kotlin (`.kt`, `.kts`) symbol extraction
+  with tree-sitter: namespaces, classes, interfaces, structs, enums, records,
+  modules, methods (Ruby `def self.x` included), properties, functions and
+  objects become entities and chunk boundaries, with imports, calls, type
+  references and inheritance in the AST graph. These files were not indexed
+  before, so exact-symbol search could not find their definitions. The Kotlin
+  grammar is vendored in `grammars/` (tree-sitter-kotlin 1.1.0, MIT, licence
+  beside it), so installing needs no native build. C# also yields constructors,
+  fields, events and delegates, Kotlin typealiases, and Ruby methods after
+  `private` / `protected` are marked not exported.
+
+### Changed
+
+- tree-sitter parsing has a budget per file: 1.5 s, and source over 2,000,000
+  characters is not parsed. A file over either is split by the regex
+  extraction instead (a warning once per file; `treeSitterFallbackCount()`
+  counts them). A grammar can be quadratic on generated code (Kotlin: 4,000
+  one-line classes take 3 s). A grammar that failed to load is no longer retried
+  for every file.
+- Over the AST graph's 5,000-file cap, files of the earlier languages are
+  taken before C#, Ruby and Kotlin files.
+- Files of those languages are re-split once after upgrading: the set of
+  indexable files changed (`SOURCE_SET_VERSION` 3), so each repo gets one full
+  walk, and only files that were not indexed before are chunked and embedded.
+  Unchanged files of every other language keep their chunks and vectors.
+
 ## 1.0.1 - 2026-12-19
 
 ### Fixed

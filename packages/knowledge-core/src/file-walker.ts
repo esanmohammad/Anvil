@@ -14,6 +14,8 @@ import { join, extname } from 'node:path';
 
 export const SOURCE_EXTENSIONS = new Set([
   '.ts', '.tsx', '.js', '.jsx', '.py', '.go', '.rs', '.java', '.php',
+  // C#, Ruby, Kotlin: parsed with tree-sitter, so their definitions are searchable by name
+  '.cs', '.rb', '.rake', '.kt', '.kts',
   // ES/CommonJS module variants: same languages, previously invisible to search_semantic / search_exact
   '.mjs', '.cjs', '.mts', '.cts',
   // Infra/config formats — chunked as whole-file module chunks (no boundary
@@ -28,8 +30,8 @@ export const SOURCE_EXTENSIONS = new Set([
  *  its next update, since neither the unchanged-repo skip nor the git-diff path
  *  would ever visit an unedited file that just became (in)eligible. The walk's
  *  content-hash cache keeps unchanged files from being re-chunked or re-embedded.
- *  v2: .mjs/.cjs/.mts/.cts. */
-export const SOURCE_SET_VERSION = 2;
+ *  v2: .mjs/.cjs/.mts/.cts. v3: .cs, .rb/.rake, .kt/.kts. */
+export const SOURCE_SET_VERSION = 3;
 
 // Extensionless infra files matched by name (Dockerfile.prod-style variants too).
 export const SOURCE_FILENAMES = new Set(['Dockerfile', 'Makefile', 'Jenkinsfile']);
@@ -73,6 +75,14 @@ export function langFromExt(ext: string): string {
       return 'java';
     case '.php':
       return 'php';
+    case '.cs':
+      return 'csharp';
+    case '.rb':
+    case '.rake':
+      return 'ruby';
+    case '.kt':
+    case '.kts':
+      return 'kotlin';
     case '.sh':
     case '.bash':
       return 'shell';
@@ -149,6 +159,15 @@ export function extractImports(lines: string[], lang: string): string[] {
       if (m) imports.push(m[1]);
     } else if (lang === 'php') {
       const m = trimmed.match(/^use\s+([\w\\]+)/);
+      if (m) imports.push(m[1]);
+    } else if (lang === 'csharp') {
+      const m = trimmed.match(/^using\s+(?:static\s+)?([\w.]+)\s*;/);
+      if (m) imports.push(m[1]);
+    } else if (lang === 'ruby') {
+      const m = trimmed.match(/^require(?:_relative)?[\s(]+['"]([^'"]+)['"]/);
+      if (m) imports.push(m[1]);
+    } else if (lang === 'kotlin') {
+      const m = trimmed.match(/^import\s+([\w.]+)/);
       if (m) imports.push(m[1]);
     }
   }

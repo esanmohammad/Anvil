@@ -148,6 +148,29 @@ function entityPatternsForLang(lang: string): EntityPattern[] {
 // Inheritance extraction
 // ---------------------------------------------------------------------------
 
+/** Type names of a C# / Kotlin base list: text inside <...> and (...) is dropped (nested too),
+ *  the rest is split on top-level commas, and a qualified name keeps its last segment. */
+function baseTypeNames(list: string): string[] {
+  const names: string[] = [];
+  let depth = 0;
+  let current = '';
+  const flush = (): void => {
+    const name = current.trim().split('.').pop() ?? '';
+    if (name) names.push(name);
+    current = '';
+  };
+  for (const ch of list) {
+    if (ch === '<' || ch === '(') depth++;
+    else if (ch === '>' || ch === ')') depth = Math.max(0, depth - 1);
+    else if (depth === 0) {
+      if (ch === ',') flush();
+      else current += ch;
+    }
+  }
+  flush();
+  return names;
+}
+
 function extractInheritance(line: string, lang: string): string[] {
   const parents: string[] = [];
   if (lang === 'typescript' || lang === 'javascript') {
@@ -166,6 +189,13 @@ function extractInheritance(line: string, lang: string): string[] {
     if (ext) parents.push(ext[1]);
     const impl = line.match(/class\s+\w+(?:\s+extends\s+\w+)?\s+implements\s+([\w,\s]+)/);
     if (impl) parents.push(...impl[1].split(',').map((s) => s.trim()).filter(Boolean));
+  } else if (lang === 'csharp' || lang === 'kotlin') {
+    // `class A : Base, IFace` / `class A(val x: Int) : Base(), IFace`: bases and interfaces share one list.
+    const m = line.match(/\b(?:class|struct|interface|record|object)\s+\w+(?:<[^>]*>)?(?:\s*\([^)]*\))?\s*:\s*([^{]+)/);
+    if (m) parents.push(...baseTypeNames(m[1].split(/\bwhere\b/)[0]));
+  } else if (lang === 'ruby') {
+    const m = line.match(/^class\s+[\w:]+\s*<\s*([\w:]+)/);
+    if (m) parents.push(m[1].split('::').pop()!);
   }
   return parents;
 }
@@ -629,6 +659,8 @@ function sourceEntityAt(fileEntities: ExtractedEntity[], relPath: string, contai
   return findEntityAtLine(fileEntities, line)?.id ?? relPath;
 }
 
+const NEWER_LANGUAGES = new Set(['csharp', 'ruby', 'kotlin']);
+
 export async function buildAstGraph(
   repoPath: string,
   opts?: { maxFiles?: number; workspaceMap?: WorkspaceMap; ignorePatterns?: string[] },
@@ -638,7 +670,11 @@ export async function buildAstGraph(
   walkDir(repoPath, files, new Set(opts?.ignorePatterns));
 
   const maxFiles = opts?.maxFiles ?? 5000;
-  const sourceFiles = files.slice(0, maxFiles);
+  // Over the cap, files of the languages indexed before C#, Ruby and Kotlin came first: those
+  // three must never push them out of the graph.
+  const isNewLanguage = (f: string): boolean => NEWER_LANGUAGES.has(langFromExt(extname(f)));
+  const sourceFiles = (files.length > maxFiles ? [...files.filter((f) => !isNewLanguage(f)), ...files.filter(isNewLanguage)] : files)
+    .slice(0, maxFiles);
   const relPaths = new Set(sourceFiles.map((f) => relative(repoPath, f)));
 
   const nodes: GraphifyNode[] = [];

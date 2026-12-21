@@ -221,7 +221,7 @@ function buildContextPrefix(
   lang: string,
   imports: string[],
 ): string {
-  const commentPrefix = ['python', 'shell', 'yaml', 'toml', 'hcl'].includes(lang) ? '#' : '//';
+  const commentPrefix = ['python', 'ruby', 'shell', 'yaml', 'toml', 'hcl'].includes(lang) ? '#' : '//';
   const moduleName = dirname(relPath).split('/').filter(Boolean).pop() ?? basename(relPath);
   const lines = [
     `${commentPrefix} File: ${relPath}`,

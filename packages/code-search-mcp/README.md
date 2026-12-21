@@ -264,7 +264,7 @@ flowchart LR
   subgraph Index["Indexing (incremental)"]
     direction TB
     A[Discover repos] --> B[Change check per repo<br/>git SHA + working-tree snapshot]
-    B --> C[AST chunking<br/>tree-sitter, 8 languages]
+    B --> C[AST chunking<br/>tree-sitter, 11 languages]
     C --> D[Per-repo code graph<br/>calls, imports, types, inheritance]
     C --> E[Cross-repo signals<br/>routes, topics, tables, env vars, ...]
     E --> F[Hash-join correlation<br/>14 strategies]
