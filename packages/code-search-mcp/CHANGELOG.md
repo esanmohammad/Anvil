@@ -1,5 +1,26 @@
 # Changelog
 
+## 2.1.0 - 2026-12-21
+
+Depends on `@esankhan3/anvil-knowledge-core` 1.0.2.
+
+### Added
+
+- History tools, listed and served only with `CODE_SEARCH_FILE_TOOLS=1`
+  (like `list_commits`; they need GitHub credentials):
+  - `get_line_history`: the commits that changed given lines of a file,
+    newest first, with the changed lines of each. First-parent history
+    (like `git log --first-parent -L`), renames followed, bounded by
+    `maxCommits`, a scan limit and an output cap; the answer says how to
+    continue when it stops early.
+  - `get_commit_pull_requests`: the pull requests of 1-50 commits, with
+    state, merge date, base branch and labels, in one GraphQL call.
+  - `get_pull_request`: one pull request in full (description, labels,
+    reviews, size, closing and referenced issues, ticket keys, changed
+    files).
+- `read_file` answers carry a `Commit: <sha> · <date>` line naming the commit
+  they were read from.
+
 ## 2.0.1 - 2026-12-21
 
 Depends on `@esankhan3/anvil-knowledge-core` 1.0.2.

@@ -6,6 +6,7 @@
 
 import { describe, it, before, after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -279,6 +280,66 @@ describe('budget floor per rate-limit resource', () => {
     fake.graph.orgs = new Map([['acme', []]]);
     fake.graph.used = 0;
     assert.equal((await c.graphql('acme', 'query {}', { org: 'acme', after: null })).status, 200);
+  });
+});
+
+describe('file versions: size limit, cache bound, shared requests', () => {
+  let repoDir = '';
+  let head = '';
+  const ids: Record<string, string> = {};
+  const g = (...a: string[]): string => execFileSync('git', ['-c', 'user.email=t@t', '-c', 'user.name=t', ...a], { cwd: repoDir, stdio: 'pipe' }).toString().trim();
+  const blobCalls = (): number => fake.count('/repos/acme/git/git/blobs/');
+  const tooLarge = (e: Error): boolean => e.name === 'BlobTooLargeError';
+  before(() => {
+    repoDir = tmp('cs-blob-');
+    g('init', '-q', '-b', 'main');
+    writeFileSync(join(repoDir, 'big.txt'), 'b'.repeat(5000));
+    writeFileSync(join(repoDir, 'small.txt'), 'small\n');
+    g('add', '-A');
+    g('commit', '-q', '-m', 'files');
+    head = g('rev-parse', 'HEAD');
+    for (const f of ['big.txt', 'small.txt']) ids[f] = g('rev-parse', `HEAD:${f}`);
+  });
+  after(() => rmSync(repoDir, { recursive: true, force: true }));
+  beforeEach(() => { fake.repos.set('acme/git', { commits: [], refs: {}, git: repoDir }); });
+
+  it('a version over the limit is refused with no request when GraphQL gave its size', async () => {
+    const c = tokenClient();
+    assert.equal((await c.fileIds('acme', 'git', 'big.txt', [head])).get(head), ids['big.txt']);
+    await assert.rejects(c.blob('acme', 'git', ids['big.txt'], undefined, 1000), tooLarge);
+    assert.equal(blobCalls(), 0);
+    assert.equal((await c.blob('acme', 'git', ids['big.txt'], undefined, 5000)).length, 5000);
+  });
+
+  it('without a known size, reading stops past the limit and nothing is cached', async () => {
+    const c = tokenClient();
+    await assert.rejects(c.blob('acme', 'git', ids['big.txt'], undefined, 1000), tooLarge);
+    assert.equal(blobCalls(), 1);
+    fake.intercept = (call) => (call.url.includes('/git/blobs/') ? { status: 200, headers: { 'content-length': '6000' }, body: 'c'.repeat(6000) } : undefined);
+    await assert.rejects(c.blob('acme', 'git', ids['small.txt'], undefined, 1000), tooLarge);
+    fake.intercept = undefined;
+    assert.equal(await c.blob('acme', 'git', ids['small.txt'], undefined, 1000), 'small\n');
+  });
+
+  it('an entry over an eighth of the cache bytes is never cached', async () => {
+    GITHUB_LIMITS.immutableCacheBytes = 16_000;
+    const c = tokenClient();
+    for (let k = 0; k < 2; k++) await c.blob('acme', 'git', ids['big.txt']);
+    assert.equal(blobCalls(), 2);
+    for (let k = 0; k < 2; k++) await c.blob('acme', 'git', ids['small.txt']);
+    assert.equal(blobCalls(), 3);
+  });
+
+  it('identical calls at once make one request: blob, fileIds, listCommitNodes', async () => {
+    fake.delayMs = 30;
+    const c = tokenClient();
+    const five = <T>(f: () => Promise<T>): Promise<T[]> => Promise.all(Array.from({ length: 5 }, f));
+    assert.deepEqual(new Set(await five(() => c.blob('acme', 'git', ids['small.txt']))), new Set(['small\n']));
+    assert.equal(blobCalls(), 1);
+    await five(() => c.fileIds('acme', 'git', 'small.txt', [head]));
+    assert.equal(fake.count('/graphql'), 1);
+    await five(() => c.listCommitNodes('acme', 'app', { perPage: 10, page: 1 }));
+    assert.equal(fake.count('/repos/acme/app/commits'), 1);
   });
 });
 

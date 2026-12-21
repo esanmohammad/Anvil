@@ -78,7 +78,7 @@ export function parseLsTree(out: string): Tracked {
 }
 
 /** HEAD's commit from plain file reads (HEAD, the loose ref, packed-refs); null when they do not say (a worktree's .git file, no commit). */
-async function headFromFiles(dir: string): Promise<string | null> {
+export async function headFromFiles(dir: string): Promise<string | null> {
   const gitDir = join(dir, '.git');
   try {
     const head = (await readFile(join(gitDir, 'HEAD'), 'utf-8')).trim();
@@ -96,14 +96,14 @@ async function headFromFiles(dir: string): Promise<string | null> {
 }
 
 /** `git <args>` in the real clone directory: no lazy fetch (a partial clone is never asked for blobs), never a repo above it. */
-function git(dir: string, args: string[], outCap?: number) {
+function git(dir: string, args: string[], outCap?: number, timeoutMs = LS_TREE_TIMEOUT_MS) {
   GIT_RUNS.count++;
   const env = {
     ...gitEnv({ home: join(tmpdir(), 'code-search-git-home'), serverUrl: '', token: null }),
     GIT_NO_LAZY_FETCH: '1',
     GIT_CEILING_DIRECTORIES: dirname(dir),
   };
-  return runTimed(runNice, 'git', args, env, LS_TREE_TIMEOUT_MS, dir, outCap);
+  return runTimed(runNice, 'git', args, env, timeoutMs, dir, outCap);
 }
 
 async function load(dir: string, sha: string): Promise<Tracked | Reason> {
@@ -165,5 +165,38 @@ export async function trackedAt(path: string): Promise<Tracked | null> {
     return typeof v === 'string' ? fallback(dir, v) : v;
   } catch {
     return fallback(dir, 'spawn_error');
+  }
+}
+
+const COMMIT_DATE_TIMEOUT_MS = 3_000;
+const COMMIT_DATES_MAX = 2_000;
+const commitDates = new Map<string, string>();
+
+/**
+ * The committer date of `sha` (ISO 8601 UTC) from the clone at `path`'s own
+ * git objects, no network; null when git cannot say. Kept per sha, since a
+ * commit never changes; a failure is not kept.
+ */
+export async function commitDateAt(path: string, sha: string): Promise<string | null> {
+  const hit = commitDates.get(sha);
+  if (hit) {
+    commitDates.delete(sha); // most recently used last
+    commitDates.set(sha, hit);
+    return hit;
+  }
+  if (!HEX.test(sha)) return null;
+  try {
+    const dir = await retryEinval(() => realpath(path));
+    const r = await git(dir, ['show', '-s', '--format=%cI', sha], 256, COMMIT_DATE_TIMEOUT_MS);
+    const out = r.stdout.trim();
+    if (r.code !== 0 || r.timedOut || !out) return null;
+    const ms = Date.parse(out);
+    if (Number.isNaN(ms)) return null;
+    const date = new Date(ms).toISOString().replace(/\.\d{3}Z$/, 'Z');
+    commitDates.set(sha, date);
+    while (commitDates.size > COMMIT_DATES_MAX) commitDates.delete(commitDates.keys().next().value!);
+    return date;
+  } catch {
+    return null;
   }
 }

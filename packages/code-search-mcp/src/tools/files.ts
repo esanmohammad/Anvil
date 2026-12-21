@@ -23,7 +23,7 @@ import { metrics } from '../observability/metrics.js';
 import { githubClient, githubCredentials } from '../github/shared.js';
 import { RefError, refCacheFromEnv, type RefLease, type RefStore, type RefTarget } from '../ref-cache.js';
 import { WorkerRefStore } from '../ref-pool.js';
-import { trackedAt, type Tracked } from './tracked-files.js';
+import { commitDateAt, headFromFiles, trackedAt, type Tracked } from './tracked-files.js';
 import { BusyError, ConcurrencyGate, GrepError } from '../zoekt/index.js';
 import { toolError, toolText, validateArgs, type InputSchema, type ToolResult } from './validate.js';
 
@@ -546,11 +546,34 @@ function utf8Boundary(b: Buffer): number {
   return lead + len > b.length ? lead : b.length;
 }
 
+/**
+ * Lines of a file of a clone under read_file's path rules (tracked files only,
+ * no symlink followed, .git never served): get_line_history's check of the
+ * commit read_file serves.
+ */
+export async function cloneFileLines(repo: Repo, input: string): Promise<{ lines: number; rel: string } | { error: string }> {
+  const target = await resolvePath(repo, input);
+  if ('error' in target) return target;
+  if (target.kind === 'dir') return { error: `${repo.name}/${target.rel} is a directory.` };
+  if (target.kind === 'symlink') return { error: `${repo.name}/${target.rel} is a symlink to ${target.target}; give the path of a file.` };
+  const r = await readRange(target.abs, 1, 1, 0, Date.now() + FILE_LIMITS.timeoutMs);
+  if (r.binary) return { error: `${repo.name}/${target.rel} is a binary file.` };
+  return { lines: r.total, rel: target.rel };
+}
+
 const LFS_POINTER = 'version https://git-lfs.github.com/spec/v1\n';
 export const n = (v: number): string => v.toLocaleString('en-US');
 
 /** The clone's GitHub identity, null when it is not a clone of a GitHub repo. */
 const identityOfClone = (repo: Repo) => repoIdentityAt(repo.path, repo.name);
+
+/** The `Commit:` header line: the commit a read serves (a checkout's own, else the clone's HEAD) and its committer date; null when no commit is known. */
+async function commitLine(repo: Repo, commit: string | undefined): Promise<string | null> {
+  const sha = commit ?? await headFromFiles(repo.path);
+  if (!sha) return null;
+  const date = await commitDateAt(repo.path, sha);
+  return `Commit: ${sha}${date ? ` · ${date}` : ''}`;
+}
 
 async function readFileTool(args: Record<string, unknown>, repo: Repo, deadline: number, at?: RefView): Promise<ToolResult> {
   const target = await resolvePath(repo, args.path as string);
@@ -571,9 +594,11 @@ async function readFileTool(args: Record<string, unknown>, repo: Repo, deadline:
     if (start > 1) return toolError(`read_file: startLine ${start} is past the end of ${where}, which has 1 line.`);
     if (startByte > 0) return toolError(`read_file: startByte ${startByte} is past the end of line 1 of ${where}, which has ${n(Buffer.byteLength(target.target))} bytes.`);
     const id = at?.tree ? at.tree.id : await identityOfClone(repo);
+    const commitRow = await commitLine(repo, at?.tree?.commit);
     return toolText([
       `# ${where}`,
       'Language: symlink · 1 lines · showing lines 1-1',
+      ...(commitRow ? [commitRow] : []),
       ...(id ? [`Link: ${permalink(id, target.rel, undefined, undefined, at?.tree?.commit)}`] : []),
       ...(at ? [at.note] : []),
       `Note: a symlink to ${target.target}; symlinks are not followed: read that path (from the symlink's directory) for its content.`,
@@ -591,8 +616,9 @@ async function readFileTool(args: Record<string, unknown>, repo: Repo, deadline:
   const language = langFromExt(extname(target.rel).toLowerCase());
   const id = at?.tree ? at.tree.id : await identityOfClone(repo);
   const commit = at?.tree?.commit;
+  const commitRow = await commitLine(repo, commit);
   if (r.total === 0 && start === 1 && startByte === 0) {
-    return toolText(`# ${where}\nLanguage: ${language} · 0 lines (empty file)${id ? `\nLink: ${permalink(id, target.rel, undefined, undefined, commit)}` : ''}${at ? `\n${at.note}` : ''}`);
+    return toolText(`# ${where}\nLanguage: ${language} · 0 lines (empty file)${commitRow ? `\n${commitRow}` : ''}${id ? `\nLink: ${permalink(id, target.rel, undefined, undefined, commit)}` : ''}${at ? `\n${at.note}` : ''}`);
   }
   if (start > r.total) return toolError(`read_file: startLine ${start} is past the end of ${where}, which has ${n(r.total)} lines.`);
   if (startByte > 0 && startByte >= r.startLineBytes) {
@@ -618,6 +644,7 @@ async function readFileTool(args: Record<string, unknown>, repo: Repo, deadline:
   const header = [
     `# ${where}`,
     `Language: ${language} · ${n(r.total)} lines · showing lines ${start}-${r.last}${next}`,
+    ...(commitRow ? [commitRow] : []),
     ...(id ? [`Link: ${permalink(id, target.rel, start, startByte > 0 ? undefined : r.last, commit)}`] : []),
     ...notes,
   ];

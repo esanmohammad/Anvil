@@ -131,7 +131,8 @@ troubleshooting: **[RUNNING.md](./RUNNING.md)**.
 
 Every tool validates its arguments against its schema and returns
 `isError: true` with a reason when they are wrong. Seventeen tools are always
-on. Four more (`read_file`, `list_tree`, `grep_code`, `list_commits`) are
+on. Seven more (`read_file`, `list_tree`, `grep_code`, `list_commits`,
+`get_line_history`, `get_commit_pull_requests`, `get_pull_request`) are
 listed and served only when the server runs with **`CODE_SEARCH_FILE_TOOLS=1`**
 (off by default).
 
@@ -186,6 +187,9 @@ clone's `origin` is a GitHub repository.
 | `read_file` | A file with line numbers, up to 2,000 lines or 200,000 bytes per call; continue with `startLine` (and `startByte` inside a very long line) | file tools on |
 | `list_tree` | Files and directories under a path, breadth-first to `depth` (default 1, max 10), up to `maxEntries` (default 1,000) | file tools on |
 | `list_commits` | Commits of a repo, newest first, read live from GitHub. Filters: `ref`, `since`, `until`, `author`, `query`, `path`. Needs GitHub credentials | file tools on |
+| `get_line_history` | The commits that changed given lines of a file, newest first, with the changed lines of each: first-parent history, renames followed. One `startLine`/`endLine` range or up to 10 `ranges`; `ref`, `maxCommits` (default 10, max 50). The answer is bounded and says how to continue. Needs GitHub credentials | file tools on |
+| `get_commit_pull_requests` | The pull requests each of 1-50 commits belongs to (state, merge date, base branch, labels), in one GitHub GraphQL call. Needs GitHub credentials | file tools on |
+| `get_pull_request` | One pull request in full: description, state, labels, reviews, size, closing and referenced issues, ticket keys mentioned, changed files (no diff). Needs GitHub credentials | file tools on |
 
 Plus MCP resources: `code-search://repos`, `code-search://system-graph`,
 `code-search://repo/{name}/profile`, `code-search://repo/{name}/graph`.
@@ -552,7 +556,7 @@ Variables without a default are unset unless you set them. Features marked
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `CODE_SEARCH_FILE_TOOLS` | off | `1` lists and serves `read_file`, `list_tree`, `grep_code`, `list_commits` and the search filters |
+| `CODE_SEARCH_FILE_TOOLS` | off | `1` lists and serves `read_file`, `list_tree`, `grep_code`, `list_commits`, `get_line_history`, `get_commit_pull_requests`, `get_pull_request` and the search filters |
 | `CODE_SEARCH_SOURCES_DIR` | the last index run's directory | Clone root the file tools read |
 | `CODE_SEARCH_ZOEKT_INDEX_DIR` | unset (`grep_code` unavailable) | Shard directory of the grep index |
 | `CODE_SEARCH_ZOEKT_ADDR` | `127.0.0.1:6070` | gRPC address of `zoekt-webserver` |

@@ -11,7 +11,9 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, rmSync, symlinkSync } from 'node:fs';
 import { join } from 'node:path';
 
-import { handleFileTool } from '../tools/files.js';
+import { handleFileTool, setRefStore } from '../tools/files.js';
+import { GIT_RUNS } from '../tools/tracked-files.js';
+import type { RefStore, RefTarget } from '../ref-cache.js';
 import type { ServerContext } from '../server.js';
 import { tmp, makeRepo } from './_harness.js';
 
@@ -71,10 +73,11 @@ after(() => {
 const base = () => `https://github.com/acme/lnk`;
 
 describe('read_file Link line', () => {
-  it('is the second header row: the commit, the lines shown as the anchor; the credentials in the origin never appear', async () => {
+  it('is the header row after the Commit line: the commit, the lines shown as the anchor; the credentials in the origin never appear', async () => {
     const rows = await ok('read_file', { repo: 'lnk', path: 'a.ts' });
     assert.equal(rows[1].startsWith('Language: '), true);
-    assert.equal(rows[2], `Link: ${base()}/blob/${head}/a.ts#L1-L10`);
+    assert.equal(rows[2].startsWith('Commit: '), true);
+    assert.equal(rows[3], `Link: ${base()}/blob/${head}/a.ts#L1-L10`);
     assert.doesNotMatch(rows.join('\n'), /SECRET|x-access-token/);
     assert.equal(linkOf(await ok('read_file', { repo: 'lnk', path: 'a.ts', startLine: 3, endLine: 5 })), `Link: ${base()}/blob/${head}/a.ts#L3-L5`);
     assert.equal(linkOf(await ok('read_file', { repo: 'lnk', path: 'a.ts', startLine: 4, endLine: 4 })), `Link: ${base()}/blob/${head}/a.ts#L4`);
@@ -109,6 +112,80 @@ describe('read_file Link line', () => {
     assert.notEqual(newHead, head);
     assert.equal(linkOf(await ok('read_file', { repo: 'lnk', path: 'a.ts', startLine: 2, endLine: 2 })), `Link: ${base()}/blob/${newHead}/a.ts#L2`);
     head = newHead;
+  });
+});
+
+describe('read_file Commit line', () => {
+  const DATE = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/;
+  let c1 = '';
+  let c2 = '';
+  const commitRow = (rows: string[]): string => rows.find((l) => l.startsWith('Commit: '))!;
+  const at = (kind: 'tree' | 'default', commit: string): RefStore => ({
+    acquire: async () => ({
+      target: (kind === 'tree'
+        ? { kind, folder: 'dated', commit, dir: join(src, 'dated'), zoektFolder: 'dated' }
+        : { kind, folder: 'dated', commit }) as RefTarget,
+      release: () => {},
+    }),
+  });
+  const commitAt = (dir: string, when: string, msg: string): string => {
+    execFileSync('git', ['-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-q', '--allow-empty', '-m', msg], { cwd: dir, env: { ...process.env, GIT_COMMITTER_DATE: when, GIT_AUTHOR_DATE: when } });
+    return git(dir, 'rev-parse', 'HEAD');
+  };
+
+  before(() => {
+    const d = makeRepo(src, 'dated', { 'a.txt': 'one\ntwo\nthree\nfour\nfive\n', 'empty.txt': '' });
+    git(d, 'remote', 'add', 'origin', 'https://github.com/acme/dated.git');
+    execFileSync('git', ['-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-q', '--amend', '--no-edit', '--date=2026-03-04T05:06:07+02:00'], { cwd: d, env: { ...process.env, GIT_COMMITTER_DATE: '2026-03-04T05:06:07+02:00' } });
+    c1 = git(d, 'rev-parse', 'HEAD');
+    c2 = commitAt(d, '2026-05-06T07:08:09-04:00', 'second');
+  });
+  after(() => setRefStore(null));
+
+  it('follows the Language line: the clone\'s HEAD commit and its committer date in UTC', async () => {
+    const rows = await ok('read_file', { repo: 'dated', path: 'a.txt' });
+    assert.equal(rows[1].startsWith('Language: '), true);
+    assert.equal(rows[2], `Commit: ${c2} · 2026-05-06T11:08:09Z`);
+    assert.equal(rows[3], `Link: ${base().replace('lnk', 'dated')}/blob/${c2}/a.txt#L1-L5`);
+  });
+
+  it('is on a paged answer, on a read from a byte offset, on an empty file and on a symlink', async () => {
+    for (const args of [{ path: 'a.txt', startLine: 3, endLine: 4 }, { path: 'a.txt', startLine: 2, endLine: 2, startByte: 1 }, { path: 'empty.txt' }]) {
+      const rows = await ok('read_file', { repo: 'dated', ...args });
+      assert.equal(rows[1].startsWith('Language: '), true);
+      assert.equal(rows[2], `Commit: ${c2} · 2026-05-06T11:08:09Z`, JSON.stringify(args));
+    }
+    assert.equal(commitRow(await ok('read_file', { repo: 'lnk', path: 'link-in' })), `Commit: ${head} · ${commitRow(await ok('read_file', { repo: 'lnk', path: 'a.ts' })).split(' · ')[1]}`);
+    assert.equal((await ok('read_file', { repo: 'lnk', path: 'link-in' }))[2].startsWith('Commit: '), true);
+  });
+
+  it('a clone with no GitHub origin has it too; an error has none', async () => {
+    assert.match(commitRow(await ok('read_file', { repo: 'noorigin', path: 'a.txt' })), /^Commit: [0-9a-f]{40} · /);
+    const r = await call('read_file', { repo: 'dated', path: 'nope.txt' });
+    assert.doesNotMatch(r.content[0].text, /Commit:/);
+  });
+
+  it('a ref read shows the commit the ref resolved to, not the clone\'s HEAD; the default branch shows the clone\'s', async () => {
+    setRefStore(at('tree', c1));
+    const rows = await ok('read_file', { repo: 'dated', path: 'a.txt', ref: 'v1' });
+    assert.equal(rows[2], `Commit: ${c1} · 2026-03-04T03:06:07Z`);
+    assert.match(rows[3], new RegExp(`^Link: .*/blob/${c1}/a\\.txt`));
+    assert.equal((await ok('read_file', { repo: 'dated', path: 'empty.txt', ref: 'v1' }))[2], `Commit: ${c1} · 2026-03-04T03:06:07Z`);
+    setRefStore(at('default', c2));
+    assert.equal((await ok('read_file', { repo: 'dated', path: 'a.txt', ref: 'main' }))[2], `Commit: ${c2} · 2026-05-06T11:08:09Z`);
+  });
+
+  it('a commit git does not have shows the SHA without a date', async () => {
+    setRefStore(at('tree', 'a'.repeat(40)));
+    assert.equal((await ok('read_file', { repo: 'dated', path: 'a.txt', ref: 'gone' }))[2], `Commit: ${'a'.repeat(40)}`);
+  });
+
+  it('the date is kept per commit: a repeated read starts no git process; the date format is ISO 8601 UTC', async () => {
+    await ok('read_file', { repo: 'dated', path: 'a.txt' });
+    const before = GIT_RUNS.count;
+    for (let i = 0; i < 3; i++) await ok('read_file', { repo: 'dated', path: 'a.txt', startLine: i + 1 });
+    assert.equal(GIT_RUNS.count - before, 0);
+    assert.match(commitRow(await ok('read_file', { repo: 'dated', path: 'a.txt' })).split(' · ')[1], DATE);
   });
 });
 

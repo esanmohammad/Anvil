@@ -26,6 +26,8 @@ import { registerIndexTools, handleIndexTool } from './tools/index-tools';
 import { registerFileTools, handleFileTool, localRefStore } from './tools/files.js';
 import { registerGrepTools, handleGrepTool } from './tools/grep.js';
 import { registerCommitTools, handleCommitTool } from './tools/commits.js';
+import { registerLineHistoryTools, handleLineHistoryTool } from './tools/line-history.js';
+import { registerPullRequestTools, handlePullRequestTool } from './tools/pull-requests.js';
 import { serveGrepPool } from './grep-pool.js';
 import { serveRefPool } from './ref-pool.js';
 import { registerResources, registerResourceTemplates, handleResource } from './resources/resources';
@@ -113,6 +115,8 @@ function createMcpServerInstance(ctx: ServerContext) {
     ...registerFileTools(),
     ...registerGrepTools(),
     ...registerCommitTools(),
+    ...registerLineHistoryTools(),
+    ...registerPullRequestTools(),
   ];
 
   server.setRequestHandler('tools/list', async () => ({
@@ -146,6 +150,12 @@ function createMcpServerInstance(ctx: ServerContext) {
 
     const commitResult = await handleCommitTool(name, args, ctx, signal);
     if (commitResult) return commitResult;
+
+    const lineHistoryResult = await handleLineHistoryTool(name, args, ctx, signal);
+    if (lineHistoryResult) return lineHistoryResult;
+
+    const pullRequestResult = await handlePullRequestTool(name, args, ctx, signal);
+    if (pullRequestResult) return pullRequestResult;
 
     return { content: [{ type: 'text', text: `Unknown tool: ${name}` }], isError: true };
   });

@@ -134,12 +134,13 @@ describe('ref on the file tools and grep_code', { skip: ZOEKT_SKIP_REASON }, () 
     const rf = ok(await file('read_file', { repo: 'alpha', path: 'a.txt' }));
     const lt = ok(await file('list_tree', { repo: 'alpha' }));
     const gr = ok(await grepCall({ pattern: 'two', repos: 'alpha' }));
-    assert.match(rf.split('\n')[2], /^Link: /);
+    assert.match(rf.split('\n')[2], /^Commit: [0-9a-f]{40} · \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/);
+    assert.match(rf.split('\n')[3], /^Link: /);
     assert.match(lt.split('\n')[2], /^Link: /);
     for (const ref of ['main', 'HEAD', 'refs/heads/main', 'heads/main', m2.slice(0, 7), m2]) {
       const note = defaultNote(ref, 'alpha');
       assert.equal(note, `Note: ref "${ref}" is the default branch of alpha: served at the indexed commit ${m2}.`);
-      assert.equal(ok(await file('read_file', { repo: 'alpha', path: 'a.txt', ref })), insertAt(rf, 3, note), `read_file ${ref}`);
+      assert.equal(ok(await file('read_file', { repo: 'alpha', path: 'a.txt', ref })), insertAt(rf, 4, note), `read_file ${ref}`);
       assert.equal(ok(await file('list_tree', { repo: 'alpha', ref })), insertAt(lt, 3, note), `list_tree ${ref}`);
       assert.equal(ok(await grepCall({ pattern: 'two', repos: 'alpha', ref })), insertAt(gr, 2, note), `grep_code ${ref}`);
     }
@@ -150,8 +151,9 @@ describe('ref on the file tools and grep_code', { skip: ZOEKT_SKIP_REASON }, () 
     const f1 = sha('alpha', 'f1');
     const rf = ok(await file('read_file', { repo: 'alpha', path: 'branch-only.txt', ref: 'feature/a/b' }));
     assert.equal(rf.split('\n')[0], '# alpha/branch-only.txt');
-    assert.equal(rf.split('\n')[2], `Link: https://github.com/acme/alpha/blob/${f1}/branch-only.txt#L1`);
-    assert.equal(rf.split('\n')[3], `Note: ref "feature/a/b" of alpha is commit ${f1}.`);
+    assert.match(rf.split('\n')[2], new RegExp(`^Commit: ${f1} · \\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\dZ$`));
+    assert.equal(rf.split('\n')[3], `Link: https://github.com/acme/alpha/blob/${f1}/branch-only.txt#L1`);
+    assert.equal(rf.split('\n')[4], `Note: ref "feature/a/b" of alpha is commit ${f1}.`);
     assert.match(rf, /\n\n1\tBRANCH_ONLY_TEXT$/);
     err(await file('read_file', { repo: 'alpha', path: 'default-only.txt', ref: 'feature/a/b' }), /^read_file: /);
     // The default branch has "two" in a.txt; the lightweight tag v1 (M1) has "one".
