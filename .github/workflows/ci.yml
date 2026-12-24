@@ -49,9 +49,6 @@ jobs:
       - name: Build agent-core
         run: npm -w @esankhan3/anvil-agent-core run build
 
-      - name: Build knowledge-core
-        run: npm -w @esankhan3/anvil-knowledge-core run build
-
       - name: Build memory-core
         run: npm -w @esankhan3/anvil-memory-core run build
 
@@ -71,24 +68,8 @@ jobs:
           test -f packages/cli/dist/dashboard/dist/index.html || { echo "::error::dist/dashboard/dist/index.html missing — vite build must have failed silently"; exit 1; }
           test -f packages/cli/dist/dashboard/server/dashboard-server.js || { echo "::error::dist/dashboard/server/dashboard-server.js missing — server build must have failed"; exit 1; }
 
-      - name: Build Code Search MCP
-        run: cd packages/code-search-mcp && node build.mjs
-
       - name: Test agent-core
         run: npm -w @esankhan3/anvil-agent-core test
-
-      - name: Test knowledge-core
-        # Side-index randomized tests at a small volume here (property 3 histories,
-        # concurrency 3 seeds; the mutation check keeps its own 50 seeds). The full
-        # volume runs locally before pushing: npm -w @esankhan3/anvil-knowledge-core run test:property:full
-        env:
-          SIDE_SEEDS: 3
-          SIDE_CONCURRENCY_SEEDS: 3
-        run: npm -w @esankhan3/anvil-knowledge-core test
-
-      - name: Test code-search-mcp
-        # Pinned-down P3/P4/P7/P8 contracts.
-        run: npm -w @esankhan3/code-search-mcp test
 
       - name: Test CLI
         run: npm -w @esankhan3/anvil-cli test
@@ -112,7 +93,6 @@ jobs:
       - name: Build leaves (for type-check deps)
         run: |
           npm -w @esankhan3/anvil-agent-core      run build
-          npm -w @esankhan3/anvil-knowledge-core  run build
           npm -w @esankhan3/anvil-memory-core     run build
           npm -w @esankhan3/anvil-convention-core run build
           npm -w @esankhan3/anvil-core-pipeline   run build

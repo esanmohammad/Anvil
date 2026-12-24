@@ -21,7 +21,6 @@ module.exports = {
     '/packages/core-pipeline/',
     '/packages/agent-core/',
     '/packages/memory-core/',
-    '/packages/knowledge-core/',
     '/packages/cli/src/commands/test.ts',
   ],
 };

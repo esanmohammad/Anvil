@@ -123,10 +123,11 @@ starts the server. Everything else (pipeline runner, agent stack,
 knowledge, memory, conventions) is shared code paths. The
 dashboard is the visualization, not a fork.
 
-**`@esankhan3/code-search-mcp`** is the *external* surface — the
-same `@anvil/knowledge-core` retriever exposed over MCP so any
+**[`@esankhan3/code-search-mcp`](https://github.com/esanmohammad/code-search-mcp)** is the *external*
+surface — the knowledge-core retriever exposed over MCP so any
 client (Claude Code, Claude Desktop, Cursor) can search your
-indexed repos. Three different fronts, one knowledge stack.
+indexed repos. It and knowledge-core are developed in their own
+repository.
 
 ---
 

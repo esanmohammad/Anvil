@@ -31,11 +31,9 @@ const ROOT = join(__dirname, '..');
 // cli is last because every other public package is one of its deps.
 const ORDER = [
   'packages/agent-core',
-  'packages/knowledge-core',
   'packages/memory-core',
   'packages/convention-core',
   'packages/core-pipeline',
-  'packages/code-search-mcp',
   'packages/cli',
 ];
 

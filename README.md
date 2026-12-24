@@ -397,9 +397,10 @@ log preserved.
 <td width="33%" valign="top">
 
 ### MCP server
-Anvil's knowledge-base retriever ships as a standalone MCP server.
+The knowledge-base retriever also ships as a standalone MCP server,
+[code-search-mcp](https://github.com/esanmohammad/code-search-mcp).
 Use it from Claude Code, Claude Desktop, Cursor, or any MCP client —
-same hybrid retrieval (vector + BM25 + graph + rerank), same project
+hybrid retrieval (vector + BM25 + graph + rerank) and a project
 graph, no dashboard required.
 
 </td>
@@ -552,11 +553,9 @@ Three different fronts ride on the same engine:
 
 - **`anvil` CLI** — `init`, `doctor`, `dashboard` (the front door)
 - **Dashboard** — full pipeline control with live agent activity
-- **`code-search-mcp`** — the standalone code-search product:
-  MCP server, the `code-search` CLI (`index` / `query` / `status` /
-  `reset` / `daemon` / `serve` / `mcp`), and the
-  `code-search-daemon` long-running indexer. Three bins, one
-  install. Works without the Anvil agent stack.
+- **[`code-search-mcp`](https://github.com/esanmohammad/code-search-mcp)** — the standalone code-search
+  product (MCP server + `code-search` CLI), developed in its own
+  repository.
 
 ### Per-package deep dives
 
@@ -566,10 +565,8 @@ Three different fronts ride on the same engine:
 | [`@anvil-dev/dashboard`](packages/dashboard/) | React UI + WebSocket pipeline orchestrator (private — bundled into the CLI tarball) |
 | [`@esankhan3/anvil-agent-core`](packages/agent-core/) | 8 LLM adapters, router, cost, OTel |
 | [`@esankhan3/anvil-core-pipeline`](packages/core-pipeline/) | Typed `Step<I,O>` graph + EventBus + hooks |
-| [`@esankhan3/anvil-knowledge-core`](packages/knowledge-core/) | AST chunks, graph, hybrid retrieval |
 | [`@esankhan3/anvil-memory-core`](packages/memory-core/) | Five-type memory, bi-temporal, drift detection |
 | [`@esankhan3/anvil-convention-core`](packages/convention-core/) | Convention extractor + promotion ledger |
-| [`@esankhan3/code-search-mcp`](packages/code-search-mcp/) | Standalone code-search: MCP server + `code-search` CLI + `code-search-daemon` |
 
 ---
 
@@ -637,14 +634,21 @@ verifies the chain automatically.
 |---|---|---|
 | [**`@esankhan3/anvil-cli`**](packages/cli) | The user-facing CLI + bundled dashboard. Run `npx @esankhan3/anvil-cli` to start. | [![npm](https://img.shields.io/npm/v/@esankhan3/anvil-cli.svg?logo=npm&label=&color=cb3837)](https://www.npmjs.com/package/@esankhan3/anvil-cli) [![downloads](https://img.shields.io/npm/dm/@esankhan3/anvil-cli.svg?label=&color=64748b)](https://www.npmjs.com/package/@esankhan3/anvil-cli) |
 | [`@esankhan3/anvil-agent-core`](packages/agent-core) | Shared LLM stack — unified `LanguageModel` interface, provider adapters, agent subprocess machinery, cost calc. | [![npm](https://img.shields.io/npm/v/@esankhan3/anvil-agent-core.svg?logo=npm&label=&color=cb3837)](https://www.npmjs.com/package/@esankhan3/anvil-agent-core) |
-| [`@esankhan3/anvil-knowledge-core`](packages/knowledge-core) | AST chunking, tree-sitter parsing, embeddings, LanceDB vector store, hybrid retrieval. | [![npm](https://img.shields.io/npm/v/@esankhan3/anvil-knowledge-core.svg?logo=npm&label=&color=cb3837)](https://www.npmjs.com/package/@esankhan3/anvil-knowledge-core) |
 | [`@esankhan3/anvil-memory-core`](packages/memory-core) | Long-term memory — five-type taxonomy, bi-temporal facts, drift detection, sleeptime ratification. **[83.4% on LoCoMo](packages/memory-core/benchmark).** | [![npm](https://img.shields.io/npm/v/@esankhan3/anvil-memory-core.svg?logo=npm&label=&color=cb3837)](https://www.npmjs.com/package/@esankhan3/anvil-memory-core) |
 | [`@esankhan3/anvil-convention-core`](packages/convention-core) | Convention extraction, rule engine, promotion ledger. | [![npm](https://img.shields.io/npm/v/@esankhan3/anvil-convention-core.svg?logo=npm&label=&color=cb3837)](https://www.npmjs.com/package/@esankhan3/anvil-convention-core) |
 | [`@esankhan3/anvil-core-pipeline`](packages/core-pipeline) | Typed `Step<I,O>` graph, `EventBus`, `StepRegistry`, lifecycle hooks. | [![npm](https://img.shields.io/npm/v/@esankhan3/anvil-core-pipeline.svg?logo=npm&label=&color=cb3837)](https://www.npmjs.com/package/@esankhan3/anvil-core-pipeline) |
-| [`@esankhan3/code-search-mcp`](packages/code-search-mcp) | Standalone code-search product — MCP server + `code-search` CLI + `code-search-daemon` (file-watcher + UDS JSON-RPC). | [![npm](https://img.shields.io/npm/v/@esankhan3/code-search-mcp.svg?logo=npm&label=&color=cb3837)](https://www.npmjs.com/package/@esankhan3/code-search-mcp) |
 
 > The dashboard (`@anvil-dev/dashboard`) is bundled inside the cli — it is
 > not published as a standalone npm package.
+
+### Moved
+
+`knowledge-core` (AST chunking, embeddings, vector store, hybrid retrieval)
+and `code-search-mcp` (MCP server + `code-search` CLI) now live in
+[esanmohammad/code-search-mcp](https://github.com/esanmohammad/code-search-mcp). They are published to npm as
+[`@esankhan3/anvil-knowledge-core`](https://www.npmjs.com/package/@esankhan3/anvil-knowledge-core)
+and [`@esankhan3/code-search-mcp`](https://www.npmjs.com/package/@esankhan3/code-search-mcp).
+The Anvil packages here depend on `@esankhan3/anvil-knowledge-core` 0.4.x from npm.
 
 ---
 

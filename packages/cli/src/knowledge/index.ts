@@ -1,5 +1,5 @@
 // Feature Factory CLI — knowledge exports
-// Only project-level graph and context assembly. Code search moved to @anvil-dev/code-search-mcp.
+// Only project-level graph and context assembly. Code search moved to @esankhan3/code-search-mcp.
 
 export * from '@esankhan3/anvil-knowledge-core';
 export * from '@esankhan3/anvil-knowledge-core';

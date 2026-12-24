@@ -321,6 +321,7 @@ Note (F1, code-search-mcp consumer): `@esankhan3/code-search-mcp`'s
 `ANVIL_LLM_*` before any agent-core module is imported, so the
 deprecation warning never fires for standalone code-search users.
 Search for `bridgeLegacyEnvVars` in `packages/code-search-mcp/src/core/config.ts`
+of the [code-search-mcp repository](https://github.com/esanmohammad/code-search-mcp)
 if behavior diverges. Only writes when canonical is unset, so explicit
 `ANVIL_*` always wins.
 

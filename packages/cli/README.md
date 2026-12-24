@@ -153,6 +153,7 @@ The CLI is the front door. The work happens in:
 - **`@anvil/core-pipeline`** — stage definitions, routing, task
   envelopes
 - **`@anvil/knowledge-core`** — codebase indexing, retrieval, graph
+  (developed in the [code-search-mcp repository](https://github.com/esanmohammad/code-search-mcp))
 - **`@anvil/memory-core`** — long-running project memory + sleeptime
   consolidation
 - **`@anvil/convention-core`** — convention learner
