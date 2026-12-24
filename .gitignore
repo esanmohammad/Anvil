@@ -27,12 +27,6 @@ packages/dashboard/server/adapters/*.js.map
 packages/dashboard/server/adapters/*.d.ts.map
 packages/dashboard/server/out/
 
-# MCP compiled output in src/ (build.mjs outputs to dist/)
-packages/code-search-mcp/src/**/*.js
-packages/code-search-mcp/src/**/*.d.ts
-packages/code-search-mcp/src/**/*.js.map
-packages/code-search-mcp/src/**/*.d.ts.map
-
 # Claude Code project memory
 .claude/
 
